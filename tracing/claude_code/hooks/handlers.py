@@ -351,6 +351,48 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     send_span(span)
 
 
+_PENDING_COMMAND_KEYS = (
+    "pending_expansion_type",
+    "pending_command_name",
+    "pending_command_args",
+    "pending_command_source",
+    "pending_command_prompt",
+)
+
+
+def _pending_command_matches(data, turn_prompt: str) -> bool:
+    """True when the stored UserPromptExpansion belongs to the turn whose prompt is *turn_prompt*.
+
+    An expansion can land while an earlier turn is still open (a queued ``/cmd``);
+    it must then wait for the turn that carries that prompt. Without a recorded
+    prompt there is nothing to compare, so the expansion is trusted.
+    """
+    if not (data.get("pending_command_name") or data.get("pending_expansion_type")):
+        return False
+    expansion_prompt = (data.get("pending_command_prompt") or "").strip()
+    if not expansion_prompt:
+        return True
+    turn = (turn_prompt or "").strip()
+    name = data.get("pending_command_name") or ""
+    return bool(
+        turn == expansion_prompt
+        or turn.startswith(expansion_prompt)
+        or (name and (turn.startswith("/" + name) or turn.startswith("<command-name>/" + name)))
+    )
+
+
+def _turn_command(state, turn_prompt: str) -> dict:
+    """The pending command metadata for this turn (empty strings when it has none)."""
+    if not _pending_command_matches(state, turn_prompt):
+        return {"expansion_type": "", "name": "", "args": "", "source": ""}
+    return {
+        "expansion_type": state.get("pending_expansion_type") or "",
+        "name": state.get("pending_command_name") or "",
+        "args": state.get("pending_command_args") or "",
+        "source": state.get("pending_command_source") or "",
+    }
+
+
 def _turn_origin_attrs(state, raw_prompt: str) -> dict:
     """Root-span attributes saying who started the turn.
 
@@ -358,10 +400,12 @@ def _turn_origin_attrs(state, raw_prompt: str) -> dict:
     published, only the origin and a routing detail (command name, session name).
     """
     entrypoint = state.get("session_entrypoint") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") or ""
-    command_name = state.get("pending_command_name") or ""
-    had_expansion = bool(command_name or state.get("pending_expansion_type"))
+    command = _turn_command(state, raw_prompt)
     origin, detail = classify_turn_origin(
-        raw_prompt, had_expansion=had_expansion, entrypoint=entrypoint, command_name=command_name
+        raw_prompt,
+        had_expansion=bool(command["name"] or command["expansion_type"]),
+        entrypoint=entrypoint,
+        command_name=command["name"],
     )
     attrs = {"turn.origin": origin}
     if detail:
@@ -372,12 +416,17 @@ def _turn_origin_attrs(state, raw_prompt: str) -> dict:
 
 
 def _handle_user_prompt_expansion(input_json: dict) -> None:
-    """Handle UserPromptExpansion: stash command metadata for the next Turn span to attach."""
+    """Handle UserPromptExpansion: stash command metadata for the turn that carries this prompt."""
     state = resolve_session(input_json)
+    # A deferred Stop is still exporting the previous turn, which clears pending state.
+    _wait_for_deferred_stop(state)
     expansion_type = input_json.get("expansion_type", "")
     command_name = input_json.get("command_name", "")
     command_args = input_json.get("command_args", "")
     command_source = input_json.get("command_source", "")
+    prompt = input_json.get("prompt", "")
+    for key in _PENDING_COMMAND_KEYS:
+        state.delete(key)
     if expansion_type:
         state.set("pending_expansion_type", expansion_type)
     if command_name:
@@ -386,6 +435,8 @@ def _handle_user_prompt_expansion(input_json: dict) -> None:
         state.set("pending_command_args", command_args)
     if command_source:
         state.set("pending_command_source", command_source)
+    if prompt:
+        state.set("pending_command_prompt", prompt)
 
 
 def _handle_user_prompt_submit(input_json: dict) -> None:
@@ -1205,6 +1256,10 @@ def _acknowledge_exported_turn(
             else:
                 data.pop("pending_subagents", None)
 
+            # A command expansion for a later (queued) prompt stays for that turn.
+            spent_command = (
+                _PENDING_COMMAND_KEYS if _pending_command_matches(data, data.get("current_trace_prompt") or "") else ()
+            )
             for key in (
                 "current_trace_id",
                 "current_trace_span_id",
@@ -1212,11 +1267,8 @@ def _acknowledge_exported_turn(
                 "current_trace_prompt",
                 "current_trace_prompt_id",
                 "trace_start_line",
-                "pending_expansion_type",
-                "pending_command_name",
-                "pending_command_args",
-                "pending_command_source",
                 "high_fidelity_span_ids",
+                *spent_command,
             ):
                 data.pop(key, None)
             state._write(data)
@@ -1328,10 +1380,9 @@ def _handle_stop(input_json: dict) -> None:
             if user_id:
                 root_attrs["user.id"] = user_id
             root_attrs.update(session_vcs_attributes(state))
-            expansion_type = state.get("pending_expansion_type") or ""
-            command_name = state.get("pending_command_name") or ""
-            command_args = state.get("pending_command_args") or ""
-            command_source = state.get("pending_command_source") or ""
+            command = _turn_command(state, user_prompt)
+            expansion_type, command_name = command["expansion_type"], command["name"]
+            command_args, command_source = command["args"], command["source"]
             if expansion_type:
                 root_attrs["command.expansion_type"] = expansion_type
             if command_name:
@@ -1399,10 +1450,9 @@ def _handle_stop(input_json: dict) -> None:
     attrs.update(session_vcs_attributes(state))
 
     # Attach command metadata from UserPromptExpansion if present
-    expansion_type = state.get("pending_expansion_type") or ""
-    command_name = state.get("pending_command_name") or ""
-    command_args = state.get("pending_command_args") or ""
-    command_source = state.get("pending_command_source") or ""
+    command = _turn_command(state, user_prompt)
+    expansion_type, command_name = command["expansion_type"], command["name"]
+    command_args, command_source = command["args"], command["source"]
     if expansion_type:
         attrs["command.expansion_type"] = expansion_type
     if command_name:
@@ -1582,6 +1632,7 @@ def _handle_stop_failure(input_json: dict) -> None:
     }
     if user_id:
         attrs["user.id"] = user_id
+    attrs.update(_turn_origin_attrs(state, user_prompt))
 
     span = build_span(
         f"Turn {trace_count} (failed)",

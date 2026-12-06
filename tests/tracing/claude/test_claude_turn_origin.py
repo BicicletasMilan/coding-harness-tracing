@@ -13,6 +13,7 @@ from tracing.claude_code.hooks.handlers import (
     _handle_permission_denied,
     _handle_session_start,
     _handle_stop,
+    _handle_stop_failure,
     _handle_user_prompt_expansion,
 )
 from tracing.claude_code.hooks.turn_origin import classify_turn_origin
@@ -63,6 +64,23 @@ TICKET = '{"ticket": {"id": 7, "title": "algo"}}'
 )
 def test_classify_turn_origin(prompt, kwargs, expected):
     assert classify_turn_origin(prompt, **kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    "prompt, expected",
+    [
+        ("<hc>Please review this</hc>", ("orchestrator", "")),
+        ("<hc>Please review this", ("orchestrator", "")),
+        ("<hc>T15Q blocked</hc>", ("orchestrator", "")),
+        ("/s3cr3t-token-abc resto", ("human", "")),
+        ("/Tokens_AND_Digits123 resto", ("human", "")),
+        ("/" + "a" * 41 + " resto", ("human", "")),
+        ("/tmp esta lleno", ("command", "tmp")),
+        ("<command-name>/commit</command-name>", ("command", "commit")),
+    ],
+)
+def test_detail_only_carries_routing_ids(prompt, expected):
+    assert classify_turn_origin(prompt) == expected
 
 
 def test_classify_does_not_mistake_paths_or_broken_json_for_machines():
@@ -165,10 +183,15 @@ class TestRootSpanOrigin:
         assert all("run the thing" not in str(v) for k, v in root.items() if k.startswith(("turn.", "session.")))
 
     def test_pending_expansion_makes_a_command_turn(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, "/my-plugin:deploy ahora")
         _handle_user_prompt_expansion(
-            {"expansion_type": "slash_command", "command_name": "my-plugin:deploy", "command_source": "plugin"}
+            {
+                "expansion_type": "slash_command",
+                "command_name": "my-plugin:deploy",
+                "command_source": "plugin",
+                "prompt": "/my-plugin:deploy ahora",
+            }
         )
-        _open_turn(state, "texto expandido sin barra")
         stop()
         root = _attrs(_spans(captured_spans[0])[0])
         assert root["turn.origin"] == "command"
@@ -190,6 +213,67 @@ class TestRootSpanOrigin:
         root = _attrs(_spans(captured_spans[0])[0])
         assert root["turn.origin"] == "orchestrator"
         assert root["turn.origin_detail"] == "t15q"
+
+
+def _expand(name, prompt, args=""):
+    _handle_user_prompt_expansion(
+        {
+            "expansion_type": "slash_command",
+            "command_name": name,
+            "command_args": args,
+            "command_source": "user",
+            "prompt": prompt,
+        }
+    )
+
+
+@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity], ids=["legacy", "high_fidelity"])
+def test_mid_turn_expansion_waits_for_the_next_turn(stop, mock_resolve, captured_spans, state):
+    """A queued /deploy typed while turn N runs belongs to the next turn, not to N."""
+    _open_turn(state, "revisa los logs")
+    _expand("deploy", "/deploy prod", args="prod")
+
+    stop()
+
+    first = _attrs(_spans(captured_spans[0])[0])
+    assert first["turn.origin"] == "human"
+    assert not any(key.startswith("command.") for key in first)
+    assert state.get("pending_command_name") == "deploy"  # kept, not wiped by turn N's export
+    assert state.get("pending_command_args") == "prod"
+
+    _open_turn(state, "/deploy prod")
+    stop()
+
+    second = _attrs(_spans(captured_spans[1])[0])
+    assert second["turn.origin"] == "command"
+    assert second["turn.origin_detail"] == "deploy"
+    assert second["command.name"] == "deploy"
+    assert second["command.args"] == "prod"
+    assert second["command.source"] == "user"
+    assert state.get("pending_command_name") is None
+
+
+def test_expansion_waits_for_a_deferred_stop(mock_resolve, state):
+    with mock.patch("tracing.claude_code.hooks.handlers._wait_for_deferred_stop") as wait:
+        _expand("deploy", "/deploy")
+    wait.assert_called_once_with(state)
+
+
+def test_new_expansion_replaces_the_previous_pending_one(mock_resolve, state):
+    _expand("review", "/review PR-1", args="PR-1")
+    _expand("commit", "/commit")
+    assert state.get("pending_command_name") == "commit"
+    assert state.get("pending_command_args") is None
+
+
+def test_stop_failure_carries_turn_origin(mock_resolve, captured_spans, state):
+    state.set("session_entrypoint", "cli")
+    _open_turn(state, HC)
+    _handle_stop_failure({"session_id": "test-session-123", "error": "rate_limit", "error_details": "x"})
+    root = _attrs(_spans(captured_spans[0])[0])
+    assert root["turn.origin"] == "orchestrator"
+    assert root["turn.origin_detail"] == "t15q"
+    assert root["session.entrypoint"] == "cli"
 
 
 def test_session_start_records_entrypoint(monkeypatch, mock_resolve, state):

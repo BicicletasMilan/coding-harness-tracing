@@ -22,9 +22,13 @@ ORIGIN_HUMAN = "human"
 _AUTOMATION_ENTRYPOINT_PREFIXES = ("sdk",)
 
 _TAG_ATTR_RE = re.compile(r"""([A-Za-z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_SLASH_COMMAND_RE = re.compile(r"/([A-Za-z][\w:.-]*)(?=\s|$)")
-_COMMAND_NAME_TAG_RE = re.compile(r"<command-name>\s*/?([^<\s]*)\s*</command-name>")
-_HC_WORKER_RE = re.compile(r"<hc>\s*(\S+)")
+# Without a UserPromptExpansion event the name comes from text a person typed, so
+# only command-shaped names count (lowercase words joined by ``:``, ``-`` or ``_``,
+# at most 40 characters): ``/s3cr3t-token`` or a path is not echoed into the detail.
+_SLASH_COMMAND_RE = re.compile(r"/([a-z]+(?:[:_-][a-z]+)*)(?=\s|$)")
+_MAX_COMMAND_NAME = 40
+_COMMAND_NAME_TAG_RE = re.compile(r"<command-name>\s*/?([\w:.-]{0,60})\s*</command-name>")
+_HC_WORKER_RE = re.compile(r"<hc>\s*(t[0-9a-z]+)(?=\s|<|$)")
 
 
 def _tag_attrs(prompt: str) -> Dict[str, str]:
@@ -66,7 +70,7 @@ def classify_turn_origin(
         return ORIGIN_COMMAND, (match.group(1) if match else "")
     if text.startswith("/"):
         match = _SLASH_COMMAND_RE.match(text)
-        if match:
+        if match and len(match.group(1)) <= _MAX_COMMAND_NAME:
             return ORIGIN_COMMAND, match.group(1)
 
     if text.startswith("<agent-message"):
@@ -79,7 +83,7 @@ def classify_turn_origin(
         return ORIGIN_CROSS_SESSION, ":".join(part for part in (name, mode) if part)
     if text.startswith("<hc>"):
         match = _HC_WORKER_RE.match(text)
-        return ORIGIN_ORCHESTRATOR, (match.group(1).split("<")[0] if match else "")
+        return ORIGIN_ORCHESTRATOR, (match.group(1) if match else "")
 
     if entrypoint.startswith(_AUTOMATION_ENTRYPOINT_PREFIXES) or _is_json_object(text):
         return ORIGIN_AUTOMATION, ""
