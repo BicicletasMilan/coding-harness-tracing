@@ -1,0 +1,255 @@
+"""turn.origin classification, its span wiring, and the hook registrations behind it."""
+
+import json
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from core.common import StateManager
+from core.hook_table import EVENT_HOOKS
+from tracing.claude_code.hooks.handlers import (
+    _handle_notification,
+    _handle_permission_denied,
+    _handle_session_start,
+    _handle_stop,
+    _handle_user_prompt_expansion,
+)
+from tracing.claude_code.hooks.turn_origin import classify_turn_origin
+
+HOOKS_JSON = Path(__file__).parents[3] / "tracing" / "claude_code" / "hooks" / "hooks.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "main_tool_cycle.jsonl"
+
+CROSS = (
+    '<cross-session-message from-name="odoo-project-ae" from-mode="prompting" id="x1">'
+    "run the thing</cross-session-message>"
+)
+HC = "<hc>t15q t84590-1a2b is blocked (permission). See: hc read t15q</hc>"
+TICKET = '{"ticket": {"id": 7, "title": "algo"}}'
+
+
+# ---------------------------------------------------------------------------
+# classify_turn_origin
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "prompt, kwargs, expected",
+    [
+        ("/review PR-42", {}, ("command", "review")),
+        ("/my-plugin:example-skill arg1", {}, ("command", "my-plugin:example-skill")),
+        ("/clear", {}, ("command", "clear")),
+        ("<command-name>/commit</command-name>\n<command-args></command-args>", {}, ("command", "commit")),
+        ("texto ya expandido de la skill", {"had_expansion": True, "command_name": "deploy"}, ("command", "deploy")),
+        ("texto ya expandido de la skill", {"had_expansion": True}, ("command", "")),
+        ('<agent-message from="Explore">found 3 files</agent-message>', {}, ("subagent_handback", "Explore")),
+        ("<task-notification><task-id>b1</task-id></task-notification>", {}, ("task_notification", "")),
+        (CROSS, {}, ("cross_session", "odoo-project-ae:prompting")),
+        ('<cross-session-message from-name="solo">hola</cross-session-message>', {}, ("cross_session", "solo")),
+        (HC, {}, ("orchestrator", "t15q")),
+        ("<hc>t9z</hc>", {}, ("orchestrator", "t9z")),
+        (TICKET, {}, ("automation", "")),
+        ("arregla el bug de las ventas", {"entrypoint": "sdk-cli"}, ("automation", "")),
+        ("arregla el bug de las ventas", {"entrypoint": "sdk-py"}, ("automation", "")),
+        ("arregla el bug de las ventas", {"entrypoint": "cli"}, ("human", "")),
+        ("arregla el bug de las ventas", {"entrypoint": "claude-vscode"}, ("human", "")),
+        ("arregla el bug de las ventas", {}, ("human", "")),
+        ("<ide_opened_file>a.py</ide_opened_file> mira esto", {}, ("human", "")),
+        ("<ide_selection>x = 1</ide_selection> por que falla", {}, ("human", "")),
+        ("<pasted_content id=1>log</pasted_content> que significa", {}, ("human", "")),
+        ("", {}, ("human", "")),
+        (None, {}, ("human", "")),
+    ],
+)
+def test_classify_turn_origin(prompt, kwargs, expected):
+    assert classify_turn_origin(prompt, **kwargs) == expected
+
+
+def test_classify_does_not_mistake_paths_or_broken_json_for_machines():
+    assert classify_turn_origin("/etc/hosts tiene un error")[0] == "human"
+    assert classify_turn_origin("{no es json")[0] == "human"
+    assert classify_turn_origin("[1, 2]")[0] == "human"
+
+
+def test_tagged_sender_wins_over_automation_entrypoint():
+    assert classify_turn_origin(HC, entrypoint="sdk-cli") == ("orchestrator", "t15q")
+
+
+def test_detail_never_carries_message_text():
+    for prompt in (CROSS, HC, '<agent-message from="Plan">secreto</agent-message>', "/review secreto"):
+        _, detail = classify_turn_origin(prompt)
+        assert "secreto" not in detail and "run the thing" not in detail and "blocked" not in detail
+
+
+# ---------------------------------------------------------------------------
+# wiring
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _enable_logging(monkeypatch):
+    monkeypatch.setenv("ARIZE_LOG_PROMPTS", "true")
+    monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", "true")
+    monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", "true")
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+
+
+@pytest.fixture
+def state(tmp_path):
+    sm = StateManager(state_dir=tmp_path, state_file=tmp_path / "state.json", lock_path=tmp_path / ".lock")
+    sm.init_state()
+    sm.set("session_id", "test-session-123")
+    sm.set("project_name", "test-project")
+    sm.set("trace_count", "1")
+    sm.set("user_id", "test-user")
+    return sm
+
+
+@pytest.fixture
+def mock_resolve(state):
+    with mock.patch("tracing.claude_code.hooks.handlers.resolve_session", return_value=state) as m:
+        yield m
+
+
+@pytest.fixture
+def captured_spans():
+    sent = []
+    with mock.patch("tracing.claude_code.hooks.handlers.send_span", side_effect=lambda s: sent.append(s) or True):
+        yield sent
+
+
+def _spans(payload):
+    return payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+
+def _attrs(span):
+    return {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
+
+
+def _open_turn(state, prompt):
+    state.set("current_trace_id", "a" * 32)
+    state.set("current_trace_span_id", "b" * 16)
+    state.set("current_trace_start_time", "1767268800000")
+    state.set("current_trace_prompt", prompt)
+    state.set("trace_start_line", "0")
+
+
+def _stop_legacy():
+    with mock.patch("tracing.claude_code.hooks.handlers.resolve_transcript_path", return_value=None):
+        _handle_stop({"session_id": "test-session-123"})
+
+
+def _stop_high_fidelity():
+    with mock.patch("tracing.claude_code.hooks.handlers.resolve_transcript_path", return_value=FIXTURE):
+        _handle_stop({"session_id": "test-session-123", "transcript_path": str(FIXTURE)})
+
+
+@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity], ids=["legacy", "high_fidelity"])
+class TestRootSpanOrigin:
+    def test_human_turn(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, "hola")
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "human"
+        assert "turn.origin_detail" not in root
+        assert "session.entrypoint" not in root
+
+    def test_cross_session_turn_with_detail_and_entrypoint(self, stop, mock_resolve, captured_spans, state):
+        state.set("session_entrypoint", "cli")
+        _open_turn(state, CROSS)
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "cross_session"
+        assert root["turn.origin_detail"] == "odoo-project-ae:prompting"
+        assert root["session.entrypoint"] == "cli"
+        assert all("run the thing" not in str(v) for k, v in root.items() if k.startswith(("turn.", "session.")))
+
+    def test_pending_expansion_makes_a_command_turn(self, stop, mock_resolve, captured_spans, state):
+        _handle_user_prompt_expansion(
+            {"expansion_type": "slash_command", "command_name": "my-plugin:deploy", "command_source": "plugin"}
+        )
+        _open_turn(state, "texto expandido sin barra")
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "command"
+        assert root["turn.origin_detail"] == "my-plugin:deploy"
+        assert root["command.name"] == "my-plugin:deploy"
+
+    def test_sdk_entrypoint_makes_automation(self, stop, mock_resolve, captured_spans, state):
+        state.set("session_entrypoint", "sdk-cli")
+        _open_turn(state, "limpia los logs")
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "automation"
+        assert root["session.entrypoint"] == "sdk-cli"
+
+    def test_origin_ignores_prompt_redaction(self, stop, monkeypatch, mock_resolve, captured_spans, state):
+        monkeypatch.setenv("ARIZE_LOG_PROMPTS", "false")
+        _open_turn(state, HC)
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "orchestrator"
+        assert root["turn.origin_detail"] == "t15q"
+
+
+def test_session_start_records_entrypoint(monkeypatch, mock_resolve, state):
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
+    _handle_session_start({"session_id": "test-session-123", "source": "startup"})
+    assert state.get("session_entrypoint") == "sdk-ts"
+
+
+def test_session_start_without_entrypoint_leaves_state_empty(mock_resolve, state):
+    _handle_session_start({"session_id": "test-session-123", "source": "startup"})
+    assert state.get("session_entrypoint") is None
+
+
+# ---------------------------------------------------------------------------
+# notification_type, permission denied, registrations
+# ---------------------------------------------------------------------------
+
+
+def _notify(state, captured_spans, payload):
+    state.set("current_trace_id", "t" * 32)
+    state.set("current_trace_span_id", "s" * 16)
+    _handle_notification({"message": "m", **payload})
+    span = _spans(captured_spans[-1])[0]
+    return span["name"], _attrs(span)["notification.type"]
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({"notification_type": "permission_prompt"}, "permission_prompt"),
+        ({"notification_type": "idle_prompt"}, "idle_prompt"),
+        ({"notification_type": "elicitation_dialog", "type": "info"}, "elicitation_dialog"),
+        ({"type": "success"}, "success"),
+        ({}, "info"),
+    ],
+)
+def test_notification_type_field(mock_resolve, captured_spans, state, payload, expected):
+    name, kind = _notify(state, captured_spans, payload)
+    assert kind == expected
+    assert name == f"Notification: {expected}"
+
+
+def test_permission_denied_records_reason(mock_resolve, captured_spans, state):
+    state.set("current_trace_id", "t" * 32)
+    state.set("current_trace_span_id", "s" * 16)
+    _handle_permission_denied(
+        {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}, "reason": "[Irreversible Local Destruction]"}
+    )
+    assert _attrs(_spans(captured_spans[0])[0])["permission.denied_reason"] == "[Irreversible Local Destruction]"
+
+
+@pytest.mark.parametrize(
+    "event, hook_name",
+    [
+        ("UserPromptExpansion", "user-prompt-expansion"),
+        ("PermissionDenied", "permission-denied"),
+    ],
+)
+def test_hooks_json_registers_event(event, hook_name):
+    hooks = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))["hooks"]
+    commands = [entry["command"] for matcher in hooks[event] for entry in matcher["hooks"]]
+    assert any(command.endswith(f"arize-hook-{hook_name}") for command in commands)
+    assert hook_name in EVENT_HOOKS["claude"]

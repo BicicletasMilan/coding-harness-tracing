@@ -40,6 +40,7 @@ from .adapter import (
 from .span_renderer import render_event_graph
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
+from .turn_origin import classify_turn_origin
 
 # ---------------------------------------------------------------------------
 # Shared helper
@@ -76,6 +77,9 @@ def _handle_session_start(input_json: dict) -> None:
     """Handle session_start: initialize session."""
     state = resolve_session(input_json)
     ensure_session_initialized(state, input_json)
+    entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").strip()
+    if entrypoint:
+        state.set("session_entrypoint", entrypoint)
     log(f"Session started: {state.get('session_id')}")
 
 
@@ -345,6 +349,26 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
         SCOPE_NAME,
     )
     send_span(span)
+
+
+def _turn_origin_attrs(state, raw_prompt: str) -> dict:
+    """Root-span attributes saying who started the turn.
+
+    Classifies the RAW prompt (before redaction); the prompt itself is never
+    published, only the origin and a routing detail (command name, session name).
+    """
+    entrypoint = state.get("session_entrypoint") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") or ""
+    command_name = state.get("pending_command_name") or ""
+    had_expansion = bool(command_name or state.get("pending_expansion_type"))
+    origin, detail = classify_turn_origin(
+        raw_prompt, had_expansion=had_expansion, entrypoint=entrypoint, command_name=command_name
+    )
+    attrs = {"turn.origin": origin}
+    if detail:
+        attrs["turn.origin_detail"] = detail
+    if entrypoint:
+        attrs["session.entrypoint"] = entrypoint
+    return attrs
 
 
 def _handle_user_prompt_expansion(input_json: dict) -> None:
@@ -1316,6 +1340,7 @@ def _handle_stop(input_json: dict) -> None:
                 root_attrs["command.args"] = redact_content(env.log_prompts, command_args)
             if command_source:
                 root_attrs["command.source"] = command_source
+            root_attrs.update(_turn_origin_attrs(state, user_prompt))
 
             span_id_overrides = {root_event.event_id: trace_span_id}
             stored_span_ids = state.get("high_fidelity_span_ids") or ""
@@ -1386,6 +1411,7 @@ def _handle_stop(input_json: dict) -> None:
         attrs["command.args"] = redact_content(env.log_prompts, command_args)
     if command_source:
         attrs["command.source"] = command_source
+    attrs.update(_turn_origin_attrs(state, user_prompt))
 
     span = build_span(
         f"Turn {trace_count}",
@@ -1590,7 +1616,8 @@ def _handle_notification(input_json: dict) -> None:
     session_id = state.get("session_id")
     message = redact_content(env.log_prompts, input_json.get("message", ""))
     title = redact_content(env.log_prompts, input_json.get("title", ""))
-    notification_type = input_json.get("type", "info")
+    # Claude Code sends ``notification_type``; ``type`` is the pre-fix fallback.
+    notification_type = input_json.get("notification_type") or input_json.get("type") or "info"
 
     attrs = {
         "session.id": session_id,
@@ -1681,6 +1708,9 @@ def _handle_permission_denied(input_json: dict) -> None:
         "permission.denied": "true",
         "input.value": tool_input,
     }
+    reason = input_json.get("reason", "")
+    if reason:
+        attrs["permission.denied_reason"] = reason
     user_id = state.get("user_id") or ""
     if user_id:
         attrs["user.id"] = user_id
