@@ -155,3 +155,118 @@ class TestPostCompact:
         span = _extract_span(captured_spans)
         attrs = _extract_attrs(span)
         assert attrs["compact.trigger"] == "auto"
+
+
+# ---------------------------------------------------------------------------
+# Full PreCompact -> PostCompact flow (task 86695: events registered in hooks.json)
+# ---------------------------------------------------------------------------
+
+# Payloads as documented at https://code.claude.com/docs/en/hooks
+_PRE = {
+    "manual": {"hook_event_name": "PreCompact", "trigger": "manual", "custom_instructions": "keep the schema"},
+    "auto": {"hook_event_name": "PreCompact", "trigger": "auto", "custom_instructions": None},
+}
+_POST = {
+    "manual": {"hook_event_name": "PostCompact", "trigger": "manual", "compact_summary": "SECRET SUMMARY"},
+    "auto": {"hook_event_name": "PostCompact", "trigger": "auto", "compact_summary": "SECRET SUMMARY"},
+}
+
+
+class TestCompactFlow:
+    @pytest.mark.parametrize("trigger", ["manual", "auto"])
+    def test_span_for_each_trigger(self, mock_resolve, captured_spans, state, trigger):
+        state.set("current_trace_id", "t" * 32)
+        state.set("current_trace_span_id", "s" * 16)
+        _handle_pre_compact(_PRE[trigger])
+        assert captured_spans == []
+        _handle_post_compact(_POST[trigger])
+        assert len(captured_spans) == 1
+        span = _extract_span(captured_spans)
+        attrs = _extract_attrs(span)
+        assert span["name"] == f"Compact ({trigger})"
+        assert span["traceId"] == "t" * 32
+        assert span["parentSpanId"] == "s" * 16
+        assert attrs == {
+            "session.id": "test-session-123",
+            "openinference.span.kind": "CHAIN",
+            "compact.trigger": trigger,
+            "user.id": "test-user",
+        }
+        assert state.get("compact_start_time") is None
+        assert state.get("compact_trigger") is None
+
+    @pytest.mark.parametrize("trigger", ["manual", "auto"])
+    def test_summary_and_instructions_not_exported(self, mock_resolve, captured_spans, state, trigger):
+        """compact_summary / custom_instructions carry conversation content: never in the span."""
+        state.set("current_trace_id", "t" * 32)
+        _handle_pre_compact(_PRE[trigger])
+        _handle_post_compact(_POST[trigger])
+        raw = repr(captured_spans)
+        assert "SECRET SUMMARY" not in raw
+        assert "keep the schema" not in raw
+
+    @pytest.mark.parametrize("trigger", ["manual", "auto"])
+    def test_no_open_turn_emits_nothing(self, mock_resolve, captured_spans, state, trigger):
+        _handle_pre_compact(_PRE[trigger])
+        _handle_post_compact(_POST[trigger])
+        assert captured_spans == []
+        assert state.get("compact_start_time") is None
+        assert state.get("compact_trigger") is None
+
+    def test_empty_payloads(self, mock_resolve, captured_spans, state):
+        """Payloads without any field: the handlers neither raise nor invent a trigger."""
+        state.set("current_trace_id", "t" * 32)
+        _handle_pre_compact({})
+        assert state.get("compact_trigger") is None
+        _handle_post_compact({})
+        assert len(captured_spans) == 1
+        span = _extract_span(captured_spans)
+        assert _extract_attrs(span)["compact.trigger"] == "unknown"
+        assert span["name"] == "Compact (unknown)"
+
+    def test_post_compact_without_pre_compact(self, mock_resolve, captured_spans, state):
+        """PreCompact missed (e.g. venv bootstrapping): span still emitted, start = now."""
+        state.set("current_trace_id", "t" * 32)
+        _handle_post_compact(_POST["auto"])
+        span = _extract_span(captured_spans)
+        assert int(span["startTimeUnixNano"]) <= int(span["endTimeUnixNano"])
+
+
+class TestCompactEntryPoints:
+    """The entry points run as hooks: PreCompact stdout becomes compaction instructions."""
+
+    def test_pre_compact_writes_nothing_to_stdout(self, mock_resolve, captured_spans, state, capsys, monkeypatch):
+        import io
+
+        from tracing.claude_code.hooks import handlers
+
+        monkeypatch.setattr(handlers, "check_requirements", lambda: True)
+        monkeypatch.setattr("sys.stdin", io.StringIO('{"trigger": "auto", "custom_instructions": null}'))
+        handlers.pre_compact()
+        assert capsys.readouterr().out == ""
+
+    def test_post_compact_writes_nothing_to_stdout(self, mock_resolve, captured_spans, state, capsys, monkeypatch):
+        import io
+
+        from tracing.claude_code.hooks import handlers
+
+        state.set("current_trace_id", "t" * 32)
+        monkeypatch.setattr(handlers, "check_requirements", lambda: True)
+        monkeypatch.setattr("sys.stdin", io.StringIO('{"trigger": "auto", "compact_summary": "x"}'))
+        handlers.post_compact()
+        assert capsys.readouterr().out == ""
+        assert len(captured_spans) == 1
+
+    def test_entry_points_swallow_errors(self, capsys, monkeypatch):
+        """A failing handler must exit 0 with empty stdout: exit 2 would block compaction."""
+        import io
+
+        from tracing.claude_code.hooks import handlers
+
+        monkeypatch.setattr(handlers, "check_requirements", lambda: True)
+        monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+        with mock.patch.object(handlers, "_handle_pre_compact", side_effect=RuntimeError("boom")):
+            handlers.pre_compact()
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert "boom" in out.err
