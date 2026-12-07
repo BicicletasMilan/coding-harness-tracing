@@ -29,6 +29,9 @@ _SLASH_COMMAND_RE = re.compile(r"/([a-z]+(?:[:_-][a-z]+)*)(?=\s|$)")
 _MAX_COMMAND_NAME = 40
 _COMMAND_NAME_TAG_RE = re.compile(r"<command-name>\s*/?([\w:.-]{0,60})\s*</command-name>")
 _HC_WORKER_RE = re.compile(r"<hc>\s*(t[0-9a-z]+)(?=\s|<|$)")
+# The sender's messaging socket in ``from="uds:/run/user/1000/cc-socks/123.sock"``.
+# A strict path shape: anything else (a name, a URL, ``..`` segments) is dropped.
+_SOCKET_PATH_RE = re.compile(r"^/(?:[\w.-]+/)*[\w.-]+\.sock$")
 
 
 def _tag_attrs(prompt: str) -> Dict[str, str]:
@@ -88,3 +91,21 @@ def classify_turn_origin(
     if entrypoint.startswith(_AUTOMATION_ENTRYPOINT_PREFIXES) or _is_json_object(text):
         return ORIGIN_AUTOMATION, ""
     return ORIGIN_HUMAN, ""
+
+
+def cross_session_origin_from(prompt: Optional[str]) -> str:
+    """Socket path of the session that sent a ``<cross-session-message>``, else ``""``.
+
+    Matches the ``session.messaging_socket`` of the sender, so a consumer can join
+    the turn to the sending session. Only a well-formed ``uds:`` socket path counts.
+    """
+    text = (prompt or "").lstrip()
+    if not text.startswith("<cross-session-message"):
+        return ""
+    sender = _tag_attrs(text).get("from", "")
+    if not sender.startswith("uds:"):
+        return ""
+    path = sender[len("uds:") :]
+    if ".." in path or not _SOCKET_PATH_RE.match(path):
+        return ""
+    return path
