@@ -37,7 +37,7 @@ from .adapter import (
     resolve_transcript_path,
     session_vcs_attributes,
 )
-from .span_renderer import render_event_graph
+from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
 
@@ -910,13 +910,7 @@ def _buffer_subagent(state, input_json: dict, ended_at_ms: int) -> bool:
 
 
 def _agent_id_from_tool(event: ToolEvent) -> str:
-    if not isinstance(event.output, dict):
-        return ""
-    result = event.output.get("toolUseResult")
-    if not isinstance(result, dict):
-        return ""
-    agent_id = result.get("agentId")
-    return agent_id if isinstance(agent_id, str) else ""
+    return tool_use_result_str(event, "agentId")
 
 
 # Background (async) subagents: the Agent tool returns ``async_launched`` at
@@ -1422,7 +1416,7 @@ def _handle_subagent_start(input_json: dict) -> None:
 
 
 def _handle_subagent_stop(input_json: dict) -> None:
-    """Handle subagent_stop: parse subagent transcript and send CHAIN span."""
+    """Handle subagent_stop: parse subagent transcript and send AGENT span."""
     state = resolve_session(input_json)
     # A background subagent outlives the turn that launched it: export it under
     # that turn's Agent span, even if no turn is open now.
@@ -1485,7 +1479,7 @@ def _handle_subagent_stop(input_json: dict) -> None:
     # Build attributes
     attrs = {
         "session.id": session_id,
-        "openinference.span.kind": "CHAIN",
+        "openinference.span.kind": "AGENT",
         "subagent.id": agent_id,
         "subagent.type": agent_type,
         "llm.model_name": model,
@@ -1501,7 +1495,7 @@ def _handle_subagent_stop(input_json: dict) -> None:
 
     span = build_span(
         f"Subagent: {agent_type}",
-        "CHAIN",
+        "AGENT",
         span_id,
         trace_id,
         parent or "",

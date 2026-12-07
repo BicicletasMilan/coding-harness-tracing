@@ -12,26 +12,22 @@ Usage (called by the shell router):
 
 from __future__ import annotations
 
-import shutil
 import sys
-from pathlib import Path
 
-from core.config import get_value, load_config
+from core.config import load_config
 from core.setup import (
+    configure_harness_backend,
     dry_run,
     ensure_shared_runtime,
     info,
-    merge_harness_entry,
-    prompt_backend,
+    install_skills,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    symlink_skills,
-    unlink_skills,
-    write_config,
+    remove_harness_files,
     write_logging_config,
 )
+from core.setup.assets import install_plugin_ts
 from tracing.opencode.constants import HARNESS_NAME
 
 # Header-marker the installer writes into the shim and checks on uninstall so
@@ -56,34 +52,16 @@ def _plugin_file():
     return PLUGIN_FILE
 
 
-def _plugin_source():
-    """Resolve the bundled plugin asset relative to THIS installer file.
-
-    Deliberately NOT via ``constants.PLUGIN_SOURCE``: at runtime the shell router
-    executes install.py from the rsynced ~/.arize/harness tree (where the .ts
-    ships alongside it), while ``tracing.opencode.constants`` is imported from the
-    venv site-packages copy, which does not carry the data asset. Resolving from
-    install.py's own location works in every delivery (repo, INSTALL_DIR) and
-    avoids the FileNotFoundError seen in real installs.
-    """
-    return Path(__file__).resolve().parent / "plugin" / "arize-tracing.ts"
-
-
 # ---------------------------------------------------------------------------
 # Plugin file-drop / removal
 # ---------------------------------------------------------------------------
 
 
 def _install_plugin() -> None:
-    """Copy the shipped plugin source into opencode's global plugin dir."""
+    """Write the generated plugin into opencode's plugin dir."""
     plugin_file = _plugin_file()
 
-    if dry_run():
-        info(f"would write opencode plugin to {plugin_file}")
-        return
-
-    _plugin_dir().mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(_plugin_source(), plugin_file)
+    install_plugin_ts("opencode", plugin_file)
 
 
 def _uninstall_plugin() -> None:
@@ -114,23 +92,11 @@ def _uninstall_plugin() -> None:
 
 def install(with_skills: bool = False) -> None:
     """Install the opencode plugin shim and register in config.json."""
+    backend = preflight_backend_replacement(HARNESS_NAME)
     ensure_shared_runtime()
 
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{HARNESS_NAME}")
-
-    if not existing_entry or not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            write_config(target, credentials, HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(HARNESS_NAME, project_name)
+    configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet.
     if (config.get("logging") if config else None) is None:
@@ -142,7 +108,7 @@ def install(with_skills: bool = False) -> None:
     _install_plugin()
 
     if with_skills:
-        symlink_skills(HARNESS_NAME)
+        install_skills(HARNESS_NAME)
 
     info("opencode tracing installed")
 
@@ -152,7 +118,7 @@ def uninstall() -> None:
     _uninstall_plugin()
 
     remove_harness_entry(HARNESS_NAME)
-    unlink_skills(HARNESS_NAME)
+    remove_harness_files(HARNESS_NAME)
     info("opencode tracing uninstalled")
 
 

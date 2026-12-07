@@ -1,13 +1,34 @@
 [project]
 name = "coding-harness-tracing"
-version = "0.1.0"
-requires-python = ">=3.9"
-# python-dotenv parses the credential file for non-interactive installs. It is
-# the only runtime dependency; keep it that way. Imported by core/setup alone,
-# never by the hooks, so a traced session still runs on the stdlib.
-# `>=1.0` resolves to 1.2.1 on Python 3.9 and 1.2.2 above it — both verified to
-# agree on every case in TestDotenvResolution.
-dependencies = ["python-dotenv>=1.0"]
+dynamic = ["version"]
+description = "Tracing for AI coding harnesses, exported to Arize AX or Phoenix"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Arize AI", email = "support@arize.com" }]
+keywords = ["arize", "phoenix", "opentelemetry", "openinference", "tracing", "observability", "coding-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Topic :: System :: Monitoring",
+]
+requires-python = ">=3.11"
+# Imported only by core/setup; hooks stay stdlib-only.
+dependencies = ["python-dotenv>=1.0", "json5>=0.17"]
+
+[project.urls]
+Homepage = "https://github.com/Arize-ai/coding-harness-tracing"
+Repository = "https://github.com/Arize-ai/coding-harness-tracing"
+Issues = "https://github.com/Arize-ai/coding-harness-tracing/issues"
+Documentation = "https://github.com/Arize-ai/coding-harness-tracing#readme"
 
 [project.optional-dependencies]
 dev = [
@@ -19,7 +40,6 @@ dev = [
     "black",
     "isort",
     "mypy",
-    "tomli; python_version < '3.11'",
 ]
 
 [project.scripts]
@@ -91,7 +111,7 @@ show_missing = true
 skip_empty = true
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
@@ -101,7 +121,7 @@ ignore = ["E501"]
 
 [tool.black]
 line-length = 120
-target-version = ["py39"]
+target-version = ["py311"]
 
 [tool.isort]
 profile = "black"
@@ -109,7 +129,7 @@ line_length = 120
 known_first_party = ["core", "tracing", "tests"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.11"
 ignore_missing_imports = true
 # Lenient baseline — tighten over time.
 check_untyped_defs = false
@@ -119,8 +139,36 @@ warn_redundant_casts = true
 files = ["core"]
 
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77", "setuptools-scm>=8,<9"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# Stops setuptools-scm adding every tracked file to the wheel, which breaks on the tracing/*/core symlinks.
+include-package-data = false
+
+# Every non-.py file `arize-harness setup` writes, read through importlib.resources
+# (core/setup/assets.py, whose PACKAGE_FILES must match this table).
+[tool.setuptools.package-data]
+"tracing.claude_code" = [".claude-plugin/plugin.json", "hooks/hooks.json", "skills/manage-claude-code-tracing/SKILL.md"]
+"tracing.codex" = ["skills/manage-codex-tracing/SKILL.md"]
+"tracing.cursor" = ["skills/manage-cursor-tracing/SKILL.md"]
+"tracing.kiro" = ["skills/manage-kiro-tracing/SKILL.md"]
+"tracing.omp" = ["plugin/arize-tracing.ts", "skills/manage-omp-tracing/SKILL.md"]
+"tracing.opencode" = ["plugin/arize-tracing.ts", "skills/manage-opencode-tracing/SKILL.md"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "tracing*"]
+# Symlinks back to core/ for the marketplace plugin folders; the wheel ships core once.
+exclude = ["tracing.claude_code.core*", "tracing.cursor.core*"]
+
+# Only v<PEP 440> release tags count. --match skips the Go CLI's cmd/ax-trace/*
+# tags, which setuptools-scm can't parse; --exclude skips v0.1.0-rc6, the same
+# CLI's release tag on main.
+[tool.setuptools_scm]
+version_file = "core/_version.py"
+fallback_version = "0.0.0"
+git_describe_command = "git describe --dirty --tags --long --match v[0-9]* --exclude v0.1.0-rc6"
+
+# Rebuild on new tags so `uv sync` reports the new version.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]

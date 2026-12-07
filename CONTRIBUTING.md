@@ -46,7 +46,7 @@ The repo also ships `.githooks/pre-commit`. If you already set `core.hooksPath` 
 
 ## Run tests and lint
 
-These two commands are the local gates. CI runs the same pytest invocation on Python 3.9 through 3.14, and the same pre-commit hooks.
+These two commands are the local gates. CI runs the same pytest invocation on Python 3.11 through 3.14, and the same pre-commit hooks.
 
 ```bash
 uv run pytest tests/ -m "not slow"
@@ -69,6 +69,92 @@ If `test_run_hook_bootstraps_on_python312_without_setuptools` fails against a uv
 
 You do not need to run the Windows jobs locally. CI runs `install.bat` and Windows hook delivery on `windows-latest`.
 
+## Testing an install locally
+
+The pytest suite never runs `install.sh`. To check that a change still installs, run the install smoke test:
+
+```bash
+scripts/smoke-install.sh
+```
+
+It builds a wheel from your checkout, installs it with `install.sh --wheel-dir --non-interactive` into a throwaway `HOME` with placeholder credentials, and then checks `status --json`, `update` and `uninstall`. Your real `~/.claude/settings.json` and `~/.arize/harness` are not touched, and neither is the checkout. CI's `unix-offline` job runs this same script on Linux and macOS, so a CI failure there reproduces with this command. The harness defaults to `claude`. Pass another one to test it, for example `scripts/smoke-install.sh copilot`.
+
+CI installs with Python 3.11. To match it:
+
+```bash
+UV_PYTHON=3.11 scripts/smoke-install.sh
+```
+
+To inspect the install afterwards, set `SMOKE_KEEP=1`. The script then skips the uninstall, leaves the throwaway `HOME` in place and, pass or fail, prints its path along with the commands to run `status` against it and to delete it:
+
+```bash
+SMOKE_KEEP=1 scripts/smoke-install.sh
+```
+
+To check a built wheel the way PyPI users install it, run the wheel smoke test. It installs the wheel with `uv tool install` and, for every harness in its own throwaway `HOME`, runs setup, status, a second setup and uninstall. Pass a folder holding the `python-dotenv` and `json5` wheels to stay offline. CI's `wheel-smoke` job runs it on Linux and macOS:
+
+```bash
+uv build --wheel --out-dir dist
+scripts/smoke-wheel.sh dist/coding_harness_tracing-*.whl
+```
+
+To run the same smoke test in a clean Linux container, use the container helper. CI's `linux-distro-offline` job runs this same helper, so a failure there reproduces with the same command:
+
+```bash
+scripts/test-in-container.sh ubuntu
+scripts/test-in-container.sh fedora copilot
+```
+
+The distro defaults to `ubuntu` (24.04), and `fedora` means Fedora 44. The harness defaults to `claude`. The helper mounts your checkout read-only and copies it inside the container, so the container never writes to it. To debug a failure, set `SMOKE_SHELL=1`. After the run, pass or fail, the helper opens a shell in the container with the install kept for inspection.
+
+The helper uses [Podman](https://podman.io), which is free. Docker Desktop is not needed. Set it up once:
+
+```bash
+brew install podman
+podman machine init
+podman machine start
+```
+
+After a restart, run `podman machine start` again. If Podman is not installed, the helper falls back to any `docker` CLI, for example on [Colima](https://github.com/abiosoft/colima). Set `CONTAINER_ENGINE` to pick one yourself.
+
+## Versions
+
+The package version comes from git tags (setuptools-scm), so don't change a version in your PR. Untagged commits build as development versions like `0.2.1.dev3+g1a2b3c4`, and builds without `.git` report `0.0.0`. In code, read the version with `core.version()`; don't add another reader.
+
+## Publish to PyPI
+
+Maintainers publish `coding-harness-tracing` to [PyPI](https://pypi.org/project/coding-harness-tracing/) with [trusted publishing](https://docs.pypi.org/trusted-publishers/). No PyPI token is stored anywhere.
+
+| PyPI setting | Value |
+| --- | --- |
+| Project | `coding-harness-tracing` |
+| Owner account | `arizeai` |
+| Repository | `Arize-ai/coding-harness-tracing` |
+| Workflow | `.github/workflows/publish.yml` |
+| Environment | `pypi` |
+
+A maintainer must approve each run in the `pypi` GitHub environment before it uploads. The `pypi` environment must also limit deployment branches to `main`, because the workflow file can be edited on any branch.
+
+Renaming the workflow file or its environment breaks publishing until the PyPI publisher is changed to match.
+
+To release:
+
+1. Tag the commit `v` + a normalized [PEP 440](https://peps.python.org/pep-0440/) version, e.g. `v0.2.0`, `v0.2.0rc1`, `v0.2.0.post1` or `v0.2.0.dev1`. The workflow rejects non-normalized spellings such as `v0.2.0RC1`, `v0.2.0-rc1` or `v0.2.0.rc1`, plus local (`+abc`) and epoch (`1!`) versions. Hyphenated `v*-rcN` tags belong to the Go CLI.
+
+   ```bash
+   git tag v0.2.0rc1 && git push origin v0.2.0rc1
+   ```
+
+2. In GitHub, go to **Actions → Publish to PyPI → Run workflow**, leave "Use workflow from" on `main`, and enter the tag. The workflow checks the tag is on main, builds the tag, runs `twine check`, checks the built version matches the tag, runs `scripts/smoke-wheel.sh` on the wheel, uploads any files not already on PyPI, then installs the version from PyPI with `uv tool install` and checks `arize-harness --version`.
+
+Tick **dry-run** to run every step except the upload and the install from PyPI.
+
+If a run fails or is cancelled, re-run it or dispatch it again with the same tag. Builds are reproducible, so files already on PyPI aren't uploaded again; the run fails if the rebuilt wheel's SHA-256 differs from PyPI's (wheel only; the sdist isn't reproducible). `0.1.0rc1` predates reproducible builds, so a re-run of it always fails this check.
+
+PyPI never lets a file be replaced. To withdraw a bad version, yank it on PyPI (**Manage → Releases → Options → Yank**) with a reason, then release a fix under a new version. A yanked version still installs when pinned with `==`.
+
+Pushing a tag alone publishes nothing. Pre-releases (`aN`, `bN`, `rcN`) and dev releases (`.devN`) install only with `pip install --pre`.
+
 ## Find the code you need
 
 Shared install, config, and OTLP code lives in `core/`. Each coding assistant lives under `tracing/<harness>/`. User-facing install docs live in `tracing/<harness>/README.md`. The git clone is the source tree. A user install lives under `~/.arize/harness/` and is a different tree.
@@ -88,8 +174,8 @@ Watch for these:
 - `tracing/<harness>/install.py` owns that harness's install and uninstall flow. Shared installer helpers live in `core/setup/`.
 - Most adapters read metadata from `core.constants.HARNESSES`. Kiro and Devin keep `SERVICE_NAME` and related fields in `tracing/<harness>/constants.py` instead. Copy the pattern the nearest harness already uses.
 - Claude Code's CLI name is `claude`. Its config key and `HARNESS_NAME` are `claude-code`. `install.sh` accepts both spellings in `harness_dir()`, and only `claude` as an install command.
-- Hook processes must stay on the stdlib. `python-dotenv` is the only PyPI dependency, and only `core/setup` imports it.
-- Python 3.9 is the floor. CI rejects 3.10-only syntax.
+- Hook processes must stay on the stdlib. PyPI dependencies (`python-dotenv`, `json5`) are imported only by `core/setup`. A new one must be small, pure Python, with no dependencies of its own; add it to `pyproject.toml` and `uv.lock`, the Windows wheelhouse in `.github/workflows/ci.yml`, the dependency check in `scripts/smoke-wheel.sh`, the wheels built in `tests/core/test_wheel_install.py`, and `benchmark/requirements-build.txt`.
+- Python 3.11 is the floor. CI rejects 3.12-only syntax.
 
 ## Add a harness
 

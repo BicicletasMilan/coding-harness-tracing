@@ -19,27 +19,22 @@ Usage (called by the shell router):
 from __future__ import annotations
 
 import json
-import shutil
 import sys
-from pathlib import Path
 
 import tracing.omp.constants as omp_constants
-from core.config import get_value, load_config
-from core.setup import dry_run, ensure_shared_runtime
+from core.config import load_config, write_text_if_changed
+from core.setup import configure_harness_backend, dry_run, ensure_shared_runtime
 from core.setup import err as _err
 from core.setup import (
     info,
-    merge_harness_entry,
-    prompt_backend,
+    install_skills,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    symlink_skills,
-    unlink_skills,
-    write_config,
+    remove_harness_files,
     write_logging_config,
 )
+from core.setup.assets import install_plugin_ts
 
 # Header-marker the installer writes into the shim and checks on uninstall so
 # we never delete a user's own extension file.
@@ -74,19 +69,6 @@ def _settings_file():
     return _c.SETTINGS_FILE
 
 
-def _plugin_source():
-    """Resolve the bundled shim asset relative to THIS installer file.
-
-    Deliberately NOT via ``constants.PLUGIN_SOURCE``: at runtime the shell router
-    executes install.py from the rsynced ~/.arize/harness tree (where the .ts
-    ships alongside it), while ``tracing.omp.constants`` is imported from the venv
-    site-packages copy, which does not carry the data asset. Resolving from
-    install.py's own location works in every delivery (repo, INSTALL_DIR) and
-    avoids the FileNotFoundError seen in real installs.
-    """
-    return Path(__file__).resolve().parent / "plugin" / "arize-tracing.ts"
-
-
 # ---------------------------------------------------------------------------
 # JSON settings helpers
 # ---------------------------------------------------------------------------
@@ -106,7 +88,6 @@ def _read_settings() -> dict:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-
         _err(f"Cannot read {path}: {exc}")
         sys.exit(1)
     if not text.strip():
@@ -115,7 +96,6 @@ def _read_settings() -> dict:
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
-
         _err(f"{path} contains invalid JSON; aborting. Please fix the file and retry.\n  {exc}")
         sys.exit(1)
     return data if isinstance(data, dict) else {}
@@ -124,7 +104,7 @@ def _read_settings() -> dict:
 def _write_settings(data: dict) -> None:
     """Write *data* as pretty-printed JSON to settings.json."""
     _settings_dir().mkdir(parents=True, exist_ok=True)
-    _settings_file().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_text_if_changed(_settings_file(), json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -133,15 +113,10 @@ def _write_settings(data: dict) -> None:
 
 
 def _install_plugin() -> None:
-    """Copy the shipped shim source into omp's extensions dir."""
+    """Write the generated plugin into omp's extensions dir."""
     plugin_file = _plugin_file()
 
-    if dry_run():
-        info(f"would write omp hook to {plugin_file}")
-        return
-
-    _extensions_dir().mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(_plugin_source(), plugin_file)
+    install_plugin_ts("omp", plugin_file)
 
 
 def _uninstall_plugin() -> None:
@@ -228,23 +203,11 @@ def _unregister_extension() -> None:
 
 def install(with_skills: bool = False) -> None:
     """Install the omp tracing shim and register in config.json."""
+    backend = preflight_backend_replacement(omp_constants.HARNESS_NAME)
     ensure_shared_runtime()
 
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{omp_constants.HARNESS_NAME}")
-
-    if not existing_entry or not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(omp_constants.HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            write_config(target, credentials, omp_constants.HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(omp_constants.HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(omp_constants.HARNESS_NAME, project_name)
+    configure_harness_backend(omp_constants.HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet.
     if (config.get("logging") if config else None) is None:
@@ -257,7 +220,7 @@ def install(with_skills: bool = False) -> None:
     _register_extension()
 
     if with_skills:
-        symlink_skills(omp_constants.HARNESS_NAME)
+        install_skills(omp_constants.HARNESS_NAME)
 
     info("omp tracing installed")
 
@@ -268,7 +231,7 @@ def uninstall() -> None:
     _uninstall_plugin()
 
     remove_harness_entry(omp_constants.HARNESS_NAME)
-    unlink_skills(omp_constants.HARNESS_NAME)
+    remove_harness_files(omp_constants.HARNESS_NAME)
     info("omp tracing uninstalled")
 
 

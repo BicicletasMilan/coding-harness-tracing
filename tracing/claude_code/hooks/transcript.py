@@ -45,7 +45,8 @@ def parse_claude_transcript(
     request_ms = _valid_ms(root_event.started_at_ms)
 
     try:
-        lines = transcript.read_text(encoding="utf-8").splitlines()
+        with transcript.open(encoding="utf-8") as handle:
+            lines = list(handle)
     except (OSError, UnicodeError) as exc:
         graph.diagnostics = [
             GraphDiagnostic(
@@ -73,11 +74,11 @@ def parse_claude_transcript(
             continue
         if not isinstance(entry, dict):
             continue
-        # Claude Code 2.1.3xx also records the request it replays to the model
-        # ("api-request-blob"), with copies of earlier tool_use and tool_result
-        # blocks. Only conversation records are events; the replay would
-        # duplicate every tool as a pending span under an empty model call.
-        if entry.get("type") not in (None, "assistant", "user"):
+        # Only assistant and user records are the conversation. Newer Claude Code
+        # versions also write bookkeeping records, such as api-request-blob, that
+        # carry a copy of a message but no uuid.
+        entry_type = entry.get("type")
+        if entry_type is not None and entry_type not in ("assistant", "user"):
             continue
 
         message = entry.get("message")

@@ -1,12 +1,29 @@
 # Arize Coding Harness Tracing
 
+> **Important: certificate security update.** Existing installations should update to pip 26.2.2, certifi 2026.10.23, and the latest coding-harness-tracing package. First install Python 3.11 or later, then run the updater:
+>
+> macOS and Linux:
+> ```bash
+> curl -sSL https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.sh | bash -s -- update
+> ```
+>
+> Windows Command Prompt:
+> ```bat
+> curl.exe -fsSLo "%TEMP%\arize-install.bat" https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.bat
+> call "%TEMP%\arize-install.bat" update
+> ```
+>
+> The updater replaces an older managed Python environment and applies all three updates. See the [Python certificate incident notice](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576) for details.
+>
+> The secured pip bootstrap connects directly to `files.pythonhosted.org` with pip configuration disabled. Environments that depend on pip configuration for a private certificate authority or proxy should use the documented `--wheel-dir` offline installation path.
+
 Trace AI coding sessions to [Arize AX](https://arize.com) or [Phoenix](https://github.com/Arize-ai/phoenix) with [OpenInference](https://github.com/Arize-ai/openinference) spans. Each harness integration emits spans for prompts, tool calls, model responses, and session lifecycle events.
 
-Claude Code tracing reconstructs each turn as a `CHAIN` containing per-response `LLM` spans, correlated `TOOL` spans, and a foreground subagent `AGENT` subtree when available. See [Claude Code trace structure and current limitations](tracing/claude_code/README.md#trace-structure) for details.
+Claude Code tracing reconstructs each turn as an `AGENT` span containing per-response `LLM` spans, correlated `TOOL` spans, and a foreground subagent `AGENT` subtree when available. See [Claude Code trace structure and current limitations](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#trace-structure) for details.
 
 ## Quick Start
 
-You need Python 3.9+ and the harness you want to trace. The commands below are the three most common installs on macOS and Linux. Each one downloads the installer, asks where to send spans (Phoenix or [Arize AX](https://arize.com)), then writes credentials to `~/.arize/harness/config.json`. For Windows commands and the rest of the supported harnesses, see [Supported Harnesses](#supported-harnesses).
+You need Python 3.11+ and the harness you want to trace. The commands below are the three most common installs on macOS and Linux. Each one downloads the installer, asks where to send spans (Phoenix or [Arize AX](https://arize.com)), then writes credentials to `~/.arize/harness/config.json`. For Windows commands and the rest of the supported harnesses, see [Supported Harnesses](#supported-harnesses).
 
 ### Claude Code
 
@@ -23,7 +40,7 @@ claude plugin marketplace add Arize-ai/coding-harness-tracing
 claude plugin install claude-code-tracing@coding-harness-tracing
 ```
 
-That path skips the wizard, so set backend credentials in `~/.claude/settings.json`. See [Claude Code marketplace](tracing/claude_code/README.md#claude-code-marketplace).
+That path skips the wizard, so set backend credentials in `~/.claude/settings.json`. See [Claude Code marketplace](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#claude-code-marketplace).
 
 ### Codex
 
@@ -31,7 +48,7 @@ That path skips the wizard, so set backend credentials in `~/.claude/settings.js
 curl -sSL https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.sh | bash -s -- codex
 ```
 
-The installer registers hooks in `~/.codex/config.toml`. Codex will not run them until you trust them once: start `codex`, run `/hooks`, and approve each `arize-hook-codex-*` entry. Then run a session, for example:
+The installer registers hooks in `~/.codex/config.toml`. Codex will not run them until you trust them once: start `codex`, run `/hooks`, and approve the `arize-harness hook codex` entries. Then run a session, for example:
 
 ```bash
 codex exec "explain what this file does" path/to/file.py
@@ -51,30 +68,30 @@ Cursor 2.5+ can install from the marketplace instead. In a Cursor agent chat, ru
 /add-plugin Arize-ai/coding-harness-tracing
 ```
 
-The plugin skips the wizard. Run the bundled `manage-cursor-tracing` skill once to write credentials. See [Cursor plugin install](tracing/cursor/README.md#plugin-install).
+The plugin skips the wizard. Run the bundled `manage-cursor-tracing` skill once to write credentials. See [Cursor plugin install](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md#plugin-install).
 
 ## Supported Harnesses
 
 | Harness Integration | Install command | Name |
 |---------------------|-----------------|------|
-| [Claude Code CLI / Agent SDK](tracing/claude_code/README.md) | [macOS / Linux](tracing/claude_code/README.md#macos--linux) · [Windows](tracing/claude_code/README.md#windows-powershell) | `claude` |
-| [Claude Code CLI / Agent SDK](tracing/claude_code/README.md) | [Claude Plugin](tracing/claude_code/README.md#claude-code-marketplace) | `claude-code-tracing` |
-| [OpenAI Codex CLI](tracing/codex/README.md) | [macOS / Linux](tracing/codex/README.md#macos--linux) · [Windows](tracing/codex/README.md#windows-powershell) | `codex` |
-| [Cursor IDE / CLI](tracing/cursor/README.md) | [macOS / Linux](tracing/cursor/README.md#macos--linux) · [Windows](tracing/cursor/README.md#windows-powershell) | `cursor` |
-| [Cursor IDE / CLI](tracing/cursor/README.md) | [Cursor Plugin](tracing/cursor/README.md#plugin-install) | `cursor-tracing` |
-| [Devin](tracing/devin/README.md) | [macOS / Linux](tracing/devin/README.md#macos--linux) · [Windows](tracing/devin/README.md#windows-powershell) | `devin` |
-| [GitHub Copilot (VS Code + CLI)](tracing/copilot/README.md) | [macOS / Linux](tracing/copilot/README.md#macos--linux) · [Windows](tracing/copilot/README.md#windows-powershell) | `copilot` |
-| [Gemini CLI](tracing/gemini/README.md) | [macOS / Linux](tracing/gemini/README.md#macos--linux) · [Windows](tracing/gemini/README.md#windows-powershell) | `gemini` |
-| [Kiro CLI](tracing/kiro/README.md) | [macOS / Linux](tracing/kiro/README.md#macos--linux) · [Windows](tracing/kiro/README.md#windows-powershell) | `kiro` |
-| [Google Antigravity CLI / IDE](tracing/antigravity/README.md) | [macOS / Linux](tracing/antigravity/README.md#macos--linux) · [Windows](tracing/antigravity/README.md#windows-powershell) | `antigravity` |
-| [Opencode CLI](tracing/opencode/README.md) | [macOS / Linux](tracing/opencode/README.md#macos--linux) · [Windows](tracing/opencode/README.md#windows-powershell) | `opencode` |
-| [Oh My Pi (omp)](tracing/omp/README.md) | [macOS / Linux](tracing/omp/README.md#macos--linux) · [Windows](tracing/omp/README.md#windows-powershell) | `omp` |
+| [Claude Code CLI / Agent SDK](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#windows-powershell) | `claude` |
+| [Claude Code CLI / Agent SDK](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md) | [Claude Plugin](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#claude-code-marketplace) | `claude-code-tracing` |
+| [OpenAI Codex CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/codex/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/codex/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/codex/README.md#windows-powershell) | `codex` |
+| [Cursor IDE / CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md#windows-powershell) | `cursor` |
+| [Cursor IDE / CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md) | [Cursor Plugin](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md#plugin-install) | `cursor-tracing` |
+| [Devin](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/devin/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/devin/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/devin/README.md#windows-powershell) | `devin` |
+| [GitHub Copilot (VS Code + CLI)](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/copilot/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/copilot/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/copilot/README.md#windows-powershell) | `copilot` |
+| [Gemini CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/gemini/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/gemini/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/gemini/README.md#windows-powershell) | `gemini` |
+| [Kiro CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/kiro/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/kiro/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/kiro/README.md#windows-powershell) | `kiro` |
+| [Google Antigravity CLI / IDE](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/antigravity/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/antigravity/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/antigravity/README.md#windows-powershell) | `antigravity` |
+| [Opencode CLI](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/opencode/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/opencode/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/opencode/README.md#windows-powershell) | `opencode` |
+| [Oh My Pi (omp)](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/omp/README.md) | [macOS / Linux](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/omp/README.md#macos--linux) · [Windows](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/omp/README.md#windows-powershell) | `omp` |
 
 > **Each install link opens the ready-to-paste command for your OS — copy it and run it in a terminal**
 
-> Installing Claude Code tracing via the Claude marketplace? See [Claude Code Tracing](tracing/claude_code/README.md#claude-code-marketplace) for the marketplace-specific flow — backend credentials must be set directly in `~/.claude/settings.json` since the install wizard is skipped.
+> Installing Claude Code tracing via the Claude marketplace? See [Claude Code Tracing](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/claude_code/README.md#claude-code-marketplace) for the marketplace-specific flow — backend credentials must be set directly in `~/.claude/settings.json` since the install wizard is skipped.
 
-> Installing Cursor tracing via the Cursor marketplace? The `cursor-tracing` plugin registers all hook events automatically; run the bundled `manage-cursor-tracing` skill once after install to write backend credentials to `~/.arize/harness/config.json`. See [Cursor IDE Tracing](tracing/cursor/README.md#plugin-install) for the full flow.
+> Installing Cursor tracing via the Cursor marketplace? The `cursor-tracing` plugin registers all hook events automatically; run the bundled `manage-cursor-tracing` skill once after install to write backend credentials to `~/.arize/harness/config.json`. See [Cursor IDE Tracing](https://github.com/Arize-ai/coding-harness-tracing/blob/main/tracing/cursor/README.md#plugin-install) for the full flow.
 
 ### Setup walkthrough
 
@@ -107,7 +124,7 @@ A free-form identifier attached to every span as `user.id`. Useful when multiple
 
 #### 4. Project name
 
-The project that groups spans for this harness. Arize AX defaults to `harness/<email>`, using the first email address found in this order:
+The project that groups spans for this harness. Arize AX defaults to `<harness>/<email>`, using the first email address found in this order:
 
 1. The user ID entered during installation.
 2. `ARIZE_USER_ID`. The file named by `ARIZE_ENV_FILE` takes precedence over the process environment.
@@ -137,7 +154,7 @@ Values come from the environment, or from a dotenv file named explicitly with `A
 
 **A named file takes precedence over existing environment variables** — an already-installed harness exports `ARIZE_API_KEY`, `ARIZE_SPACE_ID` and `ARIZE_PROJECT_NAME` into every agent session, and those inherited values should not beat credentials you just wrote to a file. Only the keys below are read out of it, so a file full of unrelated settings is safe to use.
 
-Parsing is [`python-dotenv`](https://pypi.org/project/python-dotenv/)'s `dotenv_values`, so quoting, `export` prefixes, comments and escapes behave as they do for every other dotenv consumer. It is the package's only runtime dependency, imported by the installer alone — the hooks that run inside a traced session still use nothing outside the stdlib. A line it cannot parse is a hard error rather than a skip: a credential quietly falling back to the environment is the outcome this whole section exists to avoid.
+Parsing is [`python-dotenv`](https://pypi.org/project/python-dotenv/)'s `dotenv_values`, so quoting, `export` prefixes, comments and escapes behave as they do for every other dotenv consumer. Like the package's other runtime dependency, `json5`, it is imported by the installer alone — the hooks that run inside a traced session still use nothing outside the stdlib. A line it cannot parse is a hard error rather than a skip: a credential quietly falling back to the environment is the outcome this whole section exists to avoid.
 
 There is deliberately **no automatic `./.env` search**. Because a named file outranks the environment, reading the working directory would let a cloned repository's dotenv choose `ARIZE_OTLP_ENDPOINT` or `PHOENIX_ENDPOINT` while your real credentials came from the environment — installing a config that sends spans and a bearer API key to an endpoint the repo picked, for every later session on the machine. Name the file you mean:
 
@@ -154,7 +171,7 @@ ARIZE_ENV_FILE=~/.arize/onboarding.env ./install.sh claude --non-interactive
 | `ARIZE_API_KEY` + `ARIZE_SPACE_ID` | — | Arize AX credentials. Both required for the Arize backend. |
 | `PHOENIX_ENDPOINT`, `PHOENIX_API_KEY` | `http://localhost:6006` | Phoenix endpoint and optional API key. |
 | `ARIZE_BACKEND` | inferred | `arize` or `phoenix`. Inferred when unset: a space ID means Arize AX, a Phoenix endpoint means Phoenix. When both are present, or an Arize key appears with only a Phoenix endpoint, the install stops and asks you to set this rather than guess — guessing would discard one backend's credentials. |
-| `ARIZE_PROJECT_NAME` | `harness/<email>` | Arize AX project. Read only from the file named by `ARIZE_ENV_FILE`, before a saved project or generated default. The installer ignores the process environment value. |
+| `ARIZE_PROJECT_NAME` | `<harness>/<email>` | Arize AX project. Read only from the file named by `ARIZE_ENV_FILE`, before a saved project or generated default. The installer ignores the process environment value. |
 | `PHOENIX_PROJECT`, `PHOENIX_PROJECT_NAME` | harness name | Phoenix project. Read only from the file named by `ARIZE_ENV_FILE`. `PHOENIX_PROJECT` wins when both are set in that file. The installer ignores process environment values. |
 | `ARIZE_USER_ID` | — | Optional `user.id` on every span. Also an email source for the Arize AX project default when the entered install user ID is blank or is not an email address. |
 | `ARIZE_OTLP_ENDPOINT` | `otlp.arize.com:443` | Override for hosted/dedicated Arize instances. |
@@ -176,16 +193,69 @@ The API key is never echoed. The installer reports only that it found one and wh
 [arize] Backend: Arize AX at otlp.arize.com:443 (from default)
 [arize]   space ID: my-space (from /path/to/.env)
 [arize]   API key: found (from /path/to/.env)
-[arize] Project name: harness/dev@example.com (from default)
+[arize] Project name: codex/dev@example.com (from default)
 ```
 
 An API key on its own is rejected as ambiguous, since both backends use one.
+
+**Re-running setup over a saved harness replaces its backend.** A non-interactive `arize-harness setup <harness>` for a harness that is already configured rewrites its `target`, `endpoint`, `api_key` and `space_id` from the environment or `ARIZE_ENV_FILE`, so re-running it rotates keys. Nothing is inferred on this path:
+
+- `ARIZE_BACKEND` (or `--backend`) is required.
+- Phoenix needs `PHOENIX_ENDPOINT`. `PHOENIX_API_KEY` is optional, with a warning when it is unset.
+- Arize AX needs `ARIZE_API_KEY` and `ARIZE_SPACE_ID`. `ARIZE_OTLP_ENDPOINT` defaults to `otlp.arize.com:443`, with a warning.
+- `ARIZE_USER_ID`, when set, replaces the saved user ID. When it is unset, the saved one is kept.
+- Logging settings and the collector are kept. The project name is kept unless the file named by `ARIZE_ENV_FILE` sets one (`ARIZE_PROJECT_NAME`, or `PHOENIX_PROJECT` / `PHOENIX_PROJECT_NAME` for Phoenix); see [Project name](#4-project-name).
+
+If a required value is missing, setup exits non-zero and changes nothing. Interactive setup keeps the saved backend, as before.
 
 ### Updating
 
 `install.sh update` pulls the latest code and re-registers every harness already in `config.json`. Re-registering runs each harness's installer, so in a terminal it still asks for each project name, exactly as before.
 
-With no terminal to answer on — CI, a cron job, a script — it takes the stored values instead of failing. Credentials aren't re-read on that path; only the project name is confirmed, and it keeps whatever is in `config.json`.
+With no terminal to answer on — CI, a cron job, a script — it takes the stored values instead of failing. Credentials aren't re-read on that path, even though a non-interactive `setup` replaces them; only the project name is confirmed, and it keeps whatever is in `config.json`.
+
+`arize-harness update` changes nothing: it prints the command that updates the install it runs from (`uv tool upgrade coding-harness-tracing`, `pipx upgrade coding-harness-tracing`, `install.bat update`, re-running `install.sh`, or downloading a new binary) and exits non-zero. Hooks run the command link, so no re-setup is needed after an upgrade.
+
+### System-wide install (macOS, Linux)
+
+An admin can install once per machine, as root, into folders every user can read. Each user then runs `arize-harness setup <harness>`. Their hooks run the shared `arize-harness`, and their config and logs go in their own `~/.arize/harness`. Nothing is installed in their home folder.
+
+Point all three uv folders outside any home folder. If `UV_PYTHON_INSTALL_DIR` is not set, uv leaves the Python in root's home, which other users can't read.
+
+```bash
+sudo sh -c 'umask 022 && \
+  UV_TOOL_DIR=/opt/arize/tools \
+  UV_TOOL_BIN_DIR=/usr/local/bin \
+  UV_PYTHON_INSTALL_DIR=/opt/arize/python \
+  UV_PYTHON_PREFERENCE=only-managed \
+  UV_COMPILE_BYTECODE=1 \
+  uv tool install --python 3.12 coding-harness-tracing'
+```
+
+| Variable / flag | Why |
+|-----------------|-----|
+| `UV_TOOL_DIR` | The tool's environment, e.g. `/opt/arize/tools`. |
+| `UV_TOOL_BIN_DIR` | The `arize-harness` link, on every user's `PATH`, e.g. `/usr/local/bin`. |
+| `UV_PYTHON_INSTALL_DIR` | uv's Python, e.g. `/opt/arize/python`, instead of root's home. |
+| `--python 3.12` or `UV_PYTHON_PREFERENCE=only-managed` | Use a uv-managed Python 3.11+, not an older system one. |
+| `UV_COMPILE_BYTECODE=1` | Compile bytecode at install time. Users can't write `__pycache__` in root-owned folders, so without it every hook run recompiles. |
+| `umask 022` | Leave the installed files readable by every user. |
+
+Each user then runs, for example:
+
+```bash
+arize-harness setup claude
+```
+
+`status` and `uninstall` act on that user's own files only. `uninstall --all` removes that user's hooks and `~/.arize/harness`. It leaves the system install and other users' files alone.
+
+`arize-harness update` on a system install changes nothing. It prints the upgrade command with the install's own folders filled in, and exits non-zero. For the install above, the command is:
+
+```bash
+sudo sh -c 'umask 022 && UV_TOOL_DIR=/opt/arize/tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/arize/python UV_COMPILE_BYTECODE=1 uv tool upgrade coding-harness-tracing'
+```
+
+Windows has no system-wide install.
 
 ### Checking what's installed
 
@@ -216,11 +286,11 @@ Harnesses:
     hooks:    registered (/Users/me/.claude/settings.json)
 ```
 
-`hooks: NOT registered` means credentials are saved but the harness was never wired up (or something removed the hooks) — re-run the install for that harness.
+`hooks: NOT registered` means credentials are saved but the harness was never wired up (or something removed the hooks), or the `arize-harness` its hooks run no longer exists (`missing:` names it) — re-run the install for that harness.
 
 ### Running a hook by hand
 
-`arize-harness hook` runs the same handler as the matching `arize-hook-*` command. The installers still register the `arize-hook-*` commands, so existing harness configs don't need to change.
+`arize-harness hook` runs the same handler as the matching `arize-hook-*` command. Every hook entry setup writes runs `'<path>' hook <harness> [<event>]`, where `<path>` is the `arize-harness` that ran setup: the `uv tool` or `pipx` command link (`~/.local/bin/arize-harness`), or the binary. Re-running `arize-harness setup <harness>` replaces the entries older installs wrote (the `~/.arize/harness/venv` `arize-hook-*` commands) and leaves your own hooks alone.
 
 ```bash
 arize-harness hook --list                  # every harness and event it accepts
@@ -265,8 +335,8 @@ Most settings live in `.arize/harness/config.json`, but a small set of env vars 
 
 ## Contributing
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the contribution process, and the CLA
+Contributions are welcome — see [CONTRIBUTING.md](https://github.com/Arize-ai/coding-harness-tracing/blob/main/CONTRIBUTING.md) for development setup, the contribution process, and the CLA
 
 ## License
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](https://github.com/Arize-ai/coding-harness-tracing/blob/main/LICENSE)
