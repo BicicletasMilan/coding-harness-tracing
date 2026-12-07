@@ -598,12 +598,13 @@ class TestPoisonAndLaunchLimit:
         assert "dropping" in capsys.readouterr().err
 
     def test_attempt_counter_in_the_name_keeps_order(self):
-        path = Path("/x/00000000000000000001-1-aa.json")
+        path = Path("/x/00000000000000000001-abcd1234-1-raa11bb.json")
         bumped = common._entry_with_attempts(path, 1)
-        assert bumped.name == "00000000000000000001-1-aa-a1.json"
+        assert bumped.name == "00000000000000000001-abcd1234-1-raa11bb.a1.json"
         assert common._entry_attempts(bumped) == 1
-        assert common._entry_with_attempts(bumped, 2).name == "00000000000000000001-1-aa-a2.json"
+        assert common._entry_with_attempts(bumped, 2).name == "00000000000000000001-abcd1234-1-raa11bb.a2.json"
         assert common._entry_attempts(path) == 0
+        assert common._entry_digest(path) == "abcd1234"
 
     def test_launch_is_rate_limited_to_one_per_minute(self, urlopen, popen):
         common._spool_span(_span("pending"), ROUTE)
@@ -650,7 +651,7 @@ class TestGatewayErrors:
         assert common._circuit_open_for(URL) == 0
         assert _spool() == []
 
-    def test_flusher_stops_on_gateway_error_without_counting_an_attempt(self, urlopen):
+    def test_flusher_stops_on_gateway_error_and_counts_an_attempt(self, urlopen):
         for n in ("a", "b"):
             common._spool_span(_span(n), ROUTE)
             time.sleep(0.002)
@@ -658,7 +659,7 @@ class TestGatewayErrors:
         if common._LOCK_IMPL == "fcntl":
             assert common.flush_spool() == 0
             assert urlopen.call_count == 1
-            assert [common._entry_attempts(p) for p in _spool()] == [0, 0]
+            assert [common._entry_attempts(p) for p in _spool()] == [1, 0]
             assert common._circuit_open_for(URL) > 0
 
 
@@ -726,3 +727,214 @@ class TestNoFlock:
         monkeypatch.setattr(common, "_LOCK_IMPL", "mkdir")
         assert common._spool_span(_span(), ROUTE) is False
         assert _spool() == []
+
+
+def _encode_fails_for(monkeypatch, bad_name):
+    def encode(payload):
+        name = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"]
+        if name == bad_name:
+            raise ValueError("Invalid Unix nanosecond timestamp")
+        return name.encode()
+
+    monkeypatch.setattr(common, "otlp_json_to_protobuf", encode)
+
+
+class TestUnencodableSpan:
+    """B1."""
+
+    def test_open_circuit_does_not_spool_an_unencodable_span(self, urlopen, popen, monkeypatch):
+        _encode_fails_for(monkeypatch, "bad")
+        common._circuit_write(URL, common._Circuit(1, time.time() + 100, time.time()))
+        assert send_span(_span("bad")) is False
+        assert _spool() == []
+        assert send_span(_span("good")) is True  # encodable spans still spool
+        assert len(_spool()) == 1
+
+    def test_closed_circuit_still_returns_false(self, urlopen, popen, monkeypatch):
+        _encode_fails_for(monkeypatch, "bad")
+        assert send_span(_span("bad")) is False
+        urlopen.assert_not_called()
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_flusher_drops_an_unencodable_entry_and_goes_on(self, urlopen, monkeypatch, capsys):
+        _spool_with_route("bad", ROUTE)
+        _spool_with_route("good", ROUTE)
+        _encode_fails_for(monkeypatch, "bad")
+        urlopen.return_value = _ok()
+        assert common.flush_spool() == 1
+        assert _spool() == []
+        assert urlopen.call_count == 1
+        assert "cannot encode" in capsys.readouterr().err
+
+
+def _recent_failure():
+    common._circuit_write(URL, common._Circuit(1, 0.0, time.time()))
+
+
+class TestBigBodies:
+    """B2 (a), (b), (c)."""
+
+    def test_cautious_timeout_scales_with_body_size(self, urlopen):
+        _recent_failure()
+        urlopen.return_value = _ok()
+        common._post_otlp(URL, b"x" * 1000, {}, "Phoenix")
+        small = urlopen.call_args.kwargs["timeout"]
+        common._post_otlp(URL, b"x" * 1_000_000, {}, "Phoenix")
+        big = urlopen.call_args.kwargs["timeout"]
+        common._post_otlp(URL, b"x" * 500_000_000, {}, "Phoenix")
+        huge = urlopen.call_args.kwargs["timeout"]
+        assert small == common._PROBE_TIMEOUT_S
+        assert common._PROBE_TIMEOUT_S < big < 60.0
+        assert huge == 60.0  # never above the normal timeout
+
+    def test_closed_circuit_uses_the_normal_timeout(self, urlopen):
+        urlopen.return_value = _ok()
+        common._post_otlp(URL, b"x" * 1_000_000, {}, "Phoenix")
+        assert urlopen.call_args.kwargs["timeout"] == 60.0
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    @pytest.mark.parametrize("failure", [OSError("slow link"), _http_error(504)])
+    def test_flusher_counts_transport_and_gateway_failures_and_drops(self, urlopen, monkeypatch, capsys, failure):
+        monkeypatch.setattr(common, "_SMALL_BODY_BYTES", 10)  # every entry is "big": the circuit stays out of it
+        _spool_with_route("stuck", ROUTE)
+        urlopen.side_effect = failure
+        for expected in (1, 2, 3, 4):
+            assert common.flush_spool() == 0
+            assert common._entry_attempts(_spool()[0]) == expected
+        assert common.flush_spool() == 1
+        assert _spool() == []
+        assert "failed attempts" in capsys.readouterr().err
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_big_entry_failure_does_not_open_the_circuit(self, urlopen, monkeypatch):
+        monkeypatch.setattr(common, "_SMALL_BODY_BYTES", 10)
+        _spool_with_route("big", ROUTE)
+        urlopen.side_effect = OSError("slow link")
+        common.flush_spool()
+        assert common._circuit_read(URL) == common._Circuit()
+        assert urlopen.call_count == 2  # fast failure on a closed circuit: one retry, then stop
+        assert common._entry_attempts(_spool()[0]) == 1
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_small_entry_failure_opens_the_circuit(self, urlopen):
+        _spool_with_route("small", ROUTE)
+        urlopen.side_effect = OSError("down")
+        common.flush_spool()
+        assert common._circuit_open_for(URL) > 0
+        assert common._entry_attempts(_spool()[0]) == 1
+
+
+class TestEntryNames:
+    """S1."""
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="spooling needs fcntl")
+    def test_random_part_that_looks_like_a_counter_is_not_one(self, monkeypatch):
+        monkeypatch.setattr(common.os, "urandom", lambda n: bytes.fromhex("a12345"))
+        assert common._spool_span(_span(), ROUTE)
+        (path,) = _spool()
+        assert path.name.endswith("-ra12345.json")
+        assert common._entry_attempts(path) == 0
+        bumped = common._entry_with_attempts(path, 3)
+        assert common._entry_attempts(bumped) == 3
+        assert common._entry_with_attempts(bumped, 4).name.count(".a") == 1
+
+    def test_names_sort_oldest_first_and_carry_the_digest(self):
+        if common._LOCK_IMPL != "fcntl":
+            pytest.skip("spooling needs fcntl")
+        _spool_with_route("a", ROUTE)
+        _spool_with_route("b", ROUTE)
+        files = _spool()
+        assert _names() == ["a", "b"]
+        assert {common._entry_digest(p) for p in files} == {common._route_digest(ROUTE)}
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+class TestAuthErrors:
+    """S2."""
+
+    def test_three_401_in_a_row_stop_the_run_and_keep_the_entries(self, urlopen):
+        for n in "abcd":
+            _spool_with_route(n, ROUTE)
+        urlopen.side_effect = _http_error(401)
+        assert common.flush_spool() == 0
+        assert urlopen.call_count == 3
+        assert len(_spool()) == 4
+
+    def test_a_single_403_is_kept_and_the_run_goes_on(self, urlopen):
+        _spool_with_route("a", ROUTE)
+        _spool_with_route("b", ROUTE)
+        urlopen.side_effect = [_http_error(403), _ok()]
+        assert common.flush_spool() == 1
+        assert _names() == ["a"]
+
+    def test_success_resets_the_streak(self, urlopen):
+        for n in "abcde":
+            _spool_with_route(n, ROUTE)
+        urlopen.side_effect = [_http_error(401), _http_error(404), _ok(), _http_error(401), _http_error(401)]
+        assert common.flush_spool() == 1
+        assert urlopen.call_count == 5
+        assert _names() == ["a", "b", "d", "e"]
+
+    @pytest.mark.parametrize("code", [400, 413, 422])
+    def test_other_4xx_drop_the_entry(self, urlopen, code):
+        _spool_with_route("a", ROUTE)
+        urlopen.side_effect = _http_error(code)
+        assert common.flush_spool() == 1
+        assert _spool() == []
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+class TestRouteDigest:
+    """S3."""
+
+    FOREIGN = dict(ROUTE, url="http://elsewhere:6006/v1/traces")
+
+    def test_foreign_entries_are_skipped_without_being_read(self, urlopen):
+        _spool_with_route("foreign", self.FOREIGN)
+        _spool_with_route("mine", ROUTE)
+        foreign = [p for p in _spool() if common._entry_digest(p) == common._route_digest(self.FOREIGN)][0]
+        foreign.write_text("garbage")  # would be dropped as unreadable if it were opened
+        urlopen.return_value = _ok()
+        assert common.flush_spool(digests=frozenset({common._route_digest(ROUTE)})) == 1
+        assert [p.name for p in _spool()] == [foreign.name]
+        assert foreign.read_text() == "garbage"
+
+    def test_foreign_only_spool_does_not_launch_a_flusher(self, urlopen, popen):
+        _spool_with_route("foreign", self.FOREIGN)
+        urlopen.return_value = _ok()
+        assert send_span(_span()) is True
+        popen.assert_not_called()
+        assert not common._launch_marker_path().exists()
+
+    def test_launch_tells_the_flusher_its_route(self, urlopen, popen):
+        _spool_with_route("mine", ROUTE)
+        urlopen.return_value = _ok()
+        send_span(_span())
+        env = popen.call_args.kwargs["env"]
+        assert env[common._ROUTE_ENV] == common._route_digest(ROUTE)
+
+    def test_flusher_main_only_considers_that_route(self, monkeypatch):
+        flush = mock.Mock()
+        monkeypatch.setattr(common, "flush_spool", flush)
+        monkeypatch.setenv(common._ROUTE_ENV, "abc12345")
+        common.flush_spool_main()
+        flush.assert_called_once_with(digests=frozenset({"abc12345"}))
+
+    def test_nonempty_checks_the_route(self):
+        _spool_with_route("foreign", self.FOREIGN)
+        assert common._spool_nonempty()
+        assert not common._spool_nonempty(common._route_digest(ROUTE))
+        assert common._spool_nonempty(common._route_digest(self.FOREIGN))
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="launch needs fcntl.flock")
+def test_clock_set_back_allows_the_launch(urlopen, popen):
+    _spool_with_route("pending", ROUTE)
+    urlopen.return_value = _ok()
+    send_span(_span())
+    assert popen.call_count == 1
+    marker = common._launch_marker_path()
+    future = time.time() + 3600  # the clock was set back: the marker is "from the future"
+    os.utime(marker, (future, future))
+    send_span(_span())
+    assert popen.call_count == 2
