@@ -41,7 +41,13 @@ from .session_lineage import record_session_lineage, session_lineage_attributes
 from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
-from .turn_origin import ORIGIN_CROSS_SESSION, classify_turn_origin, cross_session_origin_from
+from .turn_origin import (
+    ORIGIN_CROSS_SESSION,
+    ORIGIN_ORCHESTRATOR,
+    classify_turn_origin,
+    cross_session_origin_from,
+    hc_sender_terminal,
+)
 
 # ---------------------------------------------------------------------------
 # Shared helper
@@ -420,6 +426,11 @@ def _turn_origin_attrs(state, raw_prompt: str) -> dict:
         origin_from = cross_session_origin_from(raw_prompt)
         if origin_from:
             attrs["turn.origin_from"] = origin_from
+    elif origin == ORIGIN_ORCHESTRATOR:
+        # An hc message from a terminal (not a note about a child): the sender's terminal.
+        sender = hc_sender_terminal(raw_prompt)
+        if sender:
+            attrs["turn.origin_from"] = sender
     if entrypoint:
         attrs["session.entrypoint"] = entrypoint
     attrs.update(session_lineage_attributes(state))
