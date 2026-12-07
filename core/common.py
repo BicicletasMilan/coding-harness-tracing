@@ -9,15 +9,18 @@ build_span/build_multi_span from common.sh lines 277-317 / codex common.sh lines
 
 import atexit
 import functools
+import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, Optional, TextIO
+from typing import IO, NamedTuple, Optional, TextIO
 
 from core.otlp_proto import otlp_json_to_protobuf
 
@@ -656,33 +659,580 @@ def _send_timeout() -> float:
     return value if value > 0 else DEFAULT_SEND_TIMEOUT_S
 
 
-def _post_otlp(url: str, body: bytes, headers: dict, label: str) -> bool:
-    """POST an encoded OTLP payload, logging failures. Returns True on 2xx.
+# ---------------------------------------------------------------------------
+# Resilient delivery: circuit breaker, disk spool, background flusher
+#
+# Hooks are synchronous: Claude Code waits for each one. With the backend down,
+# every send used to block the session for the whole timeout (twice, with the
+# retry) and the spans were lost. Now a transport failure opens a per-backend
+# circuit for a growing window; while it is open send_span never touches the
+# network, it writes the span to a capped spool on disk. The first send after
+# the window is the probe; once any send succeeds, a detached flusher drains
+# the spool. State lives under ~/.arize/harness/ (core.constants.BASE_DIR).
+# ---------------------------------------------------------------------------
 
-    A whole turn goes out as one payload at Stop, so a slow backend or a
-    dropped connection loses the turn. Transport errors get one retry; an HTTP
-    error is the backend's answer and is final.
+# A failure faster than this on a closed circuit is a stale keep-alive socket
+# reset, worth one retry. A slow one (timeout, 10 s TLS reset) is not retried.
+_FAST_FAILURE_S = 2.0
+_BACKOFF_BASE_S = 30.0
+_BACKOFF_CAP_S = 600.0
+# The probe after an open window, and every send within the cap window after a
+# failure, gets a short timeout and no retry: a flapping backend costs a hook
+# at most this long instead of the full send timeout.
+_PROBE_TIMEOUT_S = 10.0
+# Proxies in front of the backend answer 502/503/504 when it is down.
+_GATEWAY_ERRORS = frozenset({502, 503, 504})
+
+_SPOOL_MAX_FILES = 2000
+_SPOOL_MAX_BYTES = 100 * 1024 * 1024
+_SPOOL_MAX_AGE_S = 7 * 24 * 3600
+_SPOOL_MAX_ENTRY_BYTES = 10 * 1024 * 1024
+_SPOOL_VERSION = 2
+_FLUSH_MAX_SECONDS = 300.0
+_FLUSH_MAX_FILES = 500
+_FLUSH_MAX_SERVER_ERRORS = 3
+# An entry the backend answers with a 5xx this many times is poison: dropped.
+_FLUSH_MAX_ATTEMPTS = 5
+_FLUSH_LAUNCH_INTERVAL_S = 60.0
+# Stop a run after this many consecutive 401/403/404: config, auth or proxy trouble, not the entries'.
+_FLUSH_MAX_AUTH_ERRORS = 3
+# ...but they are not kept at the head of the queue for ever either.
+_FLUSH_MAX_AUTH_ATTEMPTS = 20
+_AUTH_ERRORS = frozenset({401, 403, 404})
+# Bodies up to this size get the short cautious timeout; larger ones get more time
+# (the socket timeout covers each send, so a big body cannot finish in 10 s on a slow link).
+_SMALL_BODY_BYTES = 256 * 1024
+_BODY_BYTES_PER_S = 100_000
+# The flusher learns its launcher's route digest through this env var.
+_ROUTE_ENV = "ARIZE_SPOOL_ROUTE"
+# HTTP 4xx the backend may accept later; every other 4xx is permanent.
+_TRANSIENT_HTTP_4XX = frozenset({408, 425, 429})
+
+
+class _PostResult(NamedTuple):
+    """Outcome of one delivery: 2xx, an HTTP answer, or a transport failure.
+
+    A gateway error (502/503/504) or a slow 5xx counts as a transport failure
+    (the backend is not really answering) and also carries its ``http_status``.
+    """
+
+    ok: bool
+    http_status: int = 0  # non-zero when the backend answered with a non-2xx
+    transport_error: str = ""  # non-empty when the backend counts as unreachable
+
+    @property
+    def transport_failed(self) -> bool:
+        return bool(self.transport_error)
+
+
+class _Circuit(NamedTuple):
+    failures: int = 0
+    open_until: float = 0.0
+    last_failure_at: float = 0.0
+
+
+def _delivery_dir(name: str) -> Path:
+    from core import constants
+
+    return constants.BASE_DIR / name
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` (0600) via a temp file in the same dir + os.replace."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _private_dir(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+
+
+# --- Circuit breaker ---
+
+
+def _circuit_file(url: str) -> Path:
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    return _delivery_dir("circuit") / f"{digest}.json"
+
+
+def _backoff_seconds(failures: int) -> float:
+    return min(_BACKOFF_BASE_S * (2 ** max(failures - 1, 0)), _BACKOFF_CAP_S)
+
+
+def _circuit_read(url: str) -> _Circuit:
+    """The breaker state for ``url``; all zeros when closed, missing or unreadable."""
+    try:
+        data = json.loads(_circuit_file(url).read_text(encoding="utf-8"))
+        failures = max(int(data.get("failures", 0)), 0)
+        open_until = float(data.get("open_until", 0.0))
+        last_failure_at = float(data.get("last_failure_at", 0.0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return _Circuit()
+    # A clock set back must not keep the circuit open or cautious for longer than the cap.
+    now = time.time()
+    return _Circuit(failures, min(open_until, now + _BACKOFF_CAP_S), min(last_failure_at, now))
+
+
+def _circuit_write(url: str, state: _Circuit) -> None:
+    try:
+        path = _circuit_file(url)
+        _private_dir(path.parent)
+        data = {"failures": state.failures, "open_until": state.open_until, "last_failure_at": state.last_failure_at}
+        _atomic_write(path, json.dumps(data).encode("utf-8"))
+    except Exception as e:  # never raise into the hook
+        log(f"circuit state not saved: {e}")
+
+
+def _circuit_delete(url: str) -> None:
+    try:
+        _circuit_file(url).unlink()
+    except OSError:
+        pass
+
+
+def _circuit_open_for(url: str) -> float:
+    """Seconds the circuit stays open for ``url``; 0 when closed or ready for a probe."""
+    return max(_circuit_read(url).open_until - time.time(), 0.0)
+
+
+def _circuit_record_failure(url: str, label: str, reason: str) -> None:
+    now = time.time()
+    failures = _circuit_read(url).failures + 1
+    window = _backoff_seconds(failures)
+    _circuit_write(url, _Circuit(failures, now + window, now))
+    error(f"{label} unreachable ({reason}); spooling for {int(window)}s")
+
+
+def _record_failure(url: str, label: str, reason: str, record: bool) -> None:
+    if record:
+        _circuit_record_failure(url, label, reason)
+    else:
+        log(f"{label} flush failed ({reason}); circuit left alone")
+
+
+def _circuit_record_success(url: str, state: _Circuit, cautious: bool) -> None:
+    """Close the window. Inside the cap window after a failure keep the marker and decay the count."""
+    if cautious:
+        _circuit_write(url, _Circuit(max(state.failures - 1, 0), 0.0, state.last_failure_at))
+    elif state != _Circuit():
+        _circuit_delete(url)
+
+
+# --- Spool ---
+
+# Entries are named <ns timestamp>-<route digest>-<pid>-r<random>[.a<attempts>].json, so a name sort
+# is oldest first and a flusher can tell whose entry it is without opening it.
+_ATTEMPTS_RE = re.compile(r"\.a(\d+)\.json$")
+_ENTRY_NAME_RE = re.compile(r"^\d{20}-[0-9a-f]{8}-\d+-r[0-9a-f]{6}(\.a\d+)?\.json$")
+
+
+def _route_digest(route: dict) -> str:
+    key = "\0".join(str(route.get(k, "")) for k in ("target", "url", "space_id"))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+
+
+def _entry_digest(path: Path) -> str:
+    parts = path.name.split("-")
+    return parts[1] if len(parts) >= 4 else ""
+
+
+def _entry_attempts(path: Path) -> int:
+    match = _ATTEMPTS_RE.search(path.name)
+    return int(match.group(1)) if match else 0
+
+
+def _entry_with_attempts(path: Path, attempts: int) -> Path:
+    stem = _ATTEMPTS_RE.sub("", path.name)
+    if stem.endswith(".json"):
+        stem = stem[: -len(".json")]
+    return path.with_name(f"{stem}.a{attempts}.json")
+
+
+def _is_entry(path: Path) -> bool:
+    return path.suffix == ".json" and not path.name.startswith(".")
+
+
+def _spool_files(digests: Optional[frozenset] = None) -> list[Path]:
+    """Spool entries, oldest first; with ``digests`` only those of the given routes."""
+    try:
+        return sorted(
+            p
+            for p in _delivery_dir("spool").iterdir()
+            if _is_entry(p) and (digests is None or _entry_digest(p) in digests)
+        )
+    except OSError:
+        return []
+
+
+def _spool_nonempty(digest: Optional[str] = None) -> bool:
+    """Whether the spool holds an entry (of the route with ``digest``, when given)."""
+    try:
+        return any(
+            _is_entry(p) and (digest is None or _entry_digest(p) == digest) for p in _delivery_dir("spool").iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _spool_prune(directory: Path) -> None:
+    """Drop entries older than the max age, then the oldest beyond the file/size caps.
+
+    Also drops entry files whose name is not in the current format (leftovers of
+    earlier layouts, which no flusher would route). Only entries and orphaned
+    ``*.tmp`` files are touched; the flush lock and the launch marker live in
+    the same dir and must never be removed.
+    """
+    now = time.time()
+    entries = []
+    for p in directory.iterdir():
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p.name.endswith(".tmp"):  # orphaned temp file of a crashed writer
+            if now - st.st_mtime > 3600:
+                p.unlink(missing_ok=True)
+            continue
+        if not _is_entry(p):
+            continue
+        if not _ENTRY_NAME_RE.match(p.name) or now - st.st_mtime > _SPOOL_MAX_AGE_S:
+            p.unlink(missing_ok=True)
+            continue
+        entries.append((p, st.st_size))
+    entries.sort(key=lambda e: e[0].name)
+    total = sum(size for _, size in entries)
+    while entries and (len(entries) > _SPOOL_MAX_FILES or total > _SPOOL_MAX_BYTES):
+        path, size = entries.pop(0)
+        path.unlink(missing_ok=True)
+        total -= size
+
+
+def _spool_span(span_dict: dict, route: dict) -> bool:
+    """Save a span payload for later delivery. Returns True when it is on disk.
+
+    The entry holds the span as received plus its non-secret routing (target,
+    URL, project, space id) so it reaches the backend and project it was meant
+    for whichever session flushes it. Credentials never reach the disk: the
+    flusher takes them from its own env, and only for a matching target and
+    URL. Files are 0600 in a 0700 dir. Without flock nothing could flush the
+    spool, so nothing is spooled and the caller keeps its re-export path.
+    """
+    if _LOCK_IMPL != "fcntl":
+        return False
+    try:
+        data = json.dumps({"v": _SPOOL_VERSION, "route": route, "span": span_dict}).encode("utf-8")
+        if len(data) > _SPOOL_MAX_ENTRY_BYTES:
+            error(f"span too large to spool ({len(data)} bytes); dropped")
+            return False
+        directory = _delivery_dir("spool")
+        _private_dir(directory)
+        name = f"{time.time_ns():020d}-{_route_digest(route)}-{os.getpid()}-r{os.urandom(3).hex()}.json"
+        _atomic_write(directory / name, data)
+    except Exception as e:  # disk full, permissions, ...: drop, never raise into the hook
+        error(f"could not spool span, dropped: {e}")
+        return False
+    try:
+        _spool_prune(directory)
+    except Exception as e:  # the span is saved; a failed prune only logs
+        log(f"spool prune failed: {e}")
+    return True
+
+
+def _try_flush_lock(path: Path):
+    """Take the flusher's exclusive non-blocking lock; returns the open file or None.
+
+    None also when flock is unavailable (Windows).
+    """
+    if _LOCK_IMPL != "fcntl":
+        return None
+    try:
+        _private_dir(path.parent)
+        fh = open(path, "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def _flush_lock_path() -> Path:
+    return _delivery_dir("spool") / ".flush.lock"
+
+
+def _launch_marker_path() -> Path:
+    return _delivery_dir("spool") / ".last-launch"
+
+
+def _service_name(span_dict: dict) -> str:
+    try:
+        for attr in span_dict["resourceSpans"][0]["resource"]["attributes"]:
+            if attr.get("key") == "service.name":
+                return str(attr.get("value", {}).get("stringValue", ""))
+    except (KeyError, IndexError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+def _count_attempt(path: Path, limit: int, what: str) -> bool:
+    """Bump the entry's attempt count; drop it at ``limit``. True when it was dropped."""
+    attempts = _entry_attempts(path) + 1
+    if attempts >= limit:
+        error(f"spool: dropping {path.name} after {attempts} failed attempts ({what})")
+        path.unlink(missing_ok=True)
+        return True
+    try:
+        path.rename(_entry_with_attempts(path, attempts))
+    except OSError:
+        pass
+    return False
+
+
+def flush_spool(
+    max_seconds: float = _FLUSH_MAX_SECONDS,
+    max_files: int = _FLUSH_MAX_FILES,
+    digests: Optional[frozenset] = None,
+) -> int:
+    """Send spooled spans oldest first; returns how many were delivered or dropped.
+
+    One flusher runs at a time (flock). Each entry is sent to the target, URL
+    and project stored with it. Credentials come from this process's env and
+    are used only when the env resolves to the same target and URL; any other
+    entry is skipped and left for a flusher that matches. With ``digests``
+    only entries of those routes are even opened (the file name carries the
+    route digest). Per entry: deleted after a 2xx or a permanent 4xx, and
+    after ``_FLUSH_MAX_ATTEMPTS`` failed attempts; kept on a transient 4xx.
+    What counts as an attempt: 5xx answers and gateway errors; transport
+    exceptions only for a big entry (a small one's transport failure is the
+    network, and already opens the circuit); 401/403/404 too, but they are
+    not the entry's fault so they get ``_FLUSH_MAX_AUTH_ATTEMPTS``. A failure
+    of a small entry (the live-send size class) opens the circuit like a
+    live send and stops the run; a failure of a big one leaves the circuit
+    alone, so one entry that never fits in the timeout cannot keep it
+    flapping for live sends, and the run goes on with the next entry. The
+    run also stops on a transient 4xx, after 3 consecutive 401/403/404 or a
+    few consecutive 5xx, or when the time/file budget is spent (skipped
+    entries do not count). Entries are sent with a size-scaled timeout.
+    """
+    lock = _try_flush_lock(_flush_lock_path())
+    if lock is None:
+        return 0
+    done = 0
+    attempted = 0
+    server_errors = 0
+    auth_errors = 0
+    env_routes: dict = {}  # service name -> (route, api_key) or None, resolved once per run
+    try:
+        deadline = time.monotonic() + max_seconds
+        for path in _spool_files(digests):
+            if time.monotonic() >= deadline or attempted >= max_files:
+                break
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                span, stored = entry["span"], entry["route"]
+                url = stored["url"]
+                target = stored["target"]
+                project = stored["project"]
+                if not (isinstance(span, dict) and isinstance(url, str) and isinstance(project, str)):
+                    raise TypeError("bad entry")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                error(f"dropping unreadable spool entry {path.name}")
+                path.unlink(missing_ok=True)
+                continue
+            service = _service_name(span)
+            if service not in env_routes:
+                env_routes[service] = _resolve_route(span)
+            resolved = env_routes[service]
+            if resolved is None:
+                continue
+            env_route, api_key = resolved
+            if (
+                env_route["target"] != target
+                or env_route["url"] != url
+                or env_route["space_id"] != stored.get("space_id", "")
+            ):
+                log(f"spool: {path.name} is for another backend; left for a matching session")
+                continue
+            if _circuit_open_for(url) > 0:
+                continue  # entries for another backend may still go
+            try:
+                request = _build_request(span, stored, api_key)
+            except Exception as e:  # an entry that cannot be encoded never will be
+                error(f"spool: dropping {path.name}, cannot encode it: {e}")
+                path.unlink(missing_ok=True)
+                continue
+            attempted += 1
+            small = len(request[1]) <= _SMALL_BODY_BYTES
+            result = _post_otlp(*request, record_failure=small, scale_timeout=True)
+
+            if result.ok:
+                path.unlink(missing_ok=True)
+                done += 1
+                server_errors = auth_errors = 0
+            elif result.transport_failed:
+                # Small: the circuit is open now and the run stops; a bare transport error is the
+                # network's, not the entry's. Big: the circuit is untouched, count it and go on.
+                if not small or result.http_status:
+                    done += _count_attempt(path, _FLUSH_MAX_ATTEMPTS, result.transport_error)
+                if small:
+                    break
+            elif result.http_status in _AUTH_ERRORS:
+                done += _count_attempt(path, _FLUSH_MAX_AUTH_ATTEMPTS, f"HTTP {result.http_status}")
+                auth_errors += 1  # a wrong key or URL is not the entry's fault
+                if auth_errors >= _FLUSH_MAX_AUTH_ERRORS:
+                    error(f"spool: {auth_errors} HTTP {result.http_status} answers in a row; stopping")
+                    break
+            elif 400 <= result.http_status < 500:
+                if result.http_status in _TRANSIENT_HTTP_4XX:
+                    break
+                path.unlink(missing_ok=True)  # the backend refuses it for good
+                done += 1
+            else:
+                done += _count_attempt(path, _FLUSH_MAX_ATTEMPTS, f"HTTP {result.http_status}")
+                server_errors += 1
+                if server_errors >= _FLUSH_MAX_SERVER_ERRORS:
+                    break
+    finally:
+        lock.close()
+    if done:
+        log(f"spool: flushed {done} span payload(s)")
+    return done
+
+
+def flush_spool_main() -> None:
+    """Entry point of the detached flusher process. Never raises."""
+    try:
+        redirect_stderr_to_log_file()
+        digest = os.environ.get(_ROUTE_ENV, "")
+        flush_spool(digests=frozenset({digest}) if digest else None)
+    except Exception as e:  # noqa: BLE001 - a detached worker must not crash noisily
+        error(f"spool flush failed: {e}")
+
+
+def _launch_flusher(digest: str = "") -> None:
+    """Start a detached flusher unless one ran or started in the last minute. Never raises.
+
+    ``digest`` is the launching session's route; the flusher then only touches entries of that route.
+    """
+    try:
+        marker = _launch_marker_path()
+        try:
+            if 0 <= time.time() - marker.stat().st_mtime < _FLUSH_LAUNCH_INTERVAL_S:
+                return  # (a negative age, a clock set back, allows the launch)
+        except OSError:
+            pass
+        probe = _try_flush_lock(_flush_lock_path())
+        if probe is None:  # running already, or flock unavailable
+            return
+        probe.close()
+        _atomic_write(marker, b"")  # also moves its mtime when it exists
+        # Same sys.path hygiene as the hook launchers: never import from the cwd.
+        code = (
+            "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+            f"from {__name__} import flush_spool_main; flush_spool_main()"
+        )
+        child_env = dict(os.environ)
+        if digest:
+            child_env[_ROUTE_ENV] = digest
+        subprocess.Popen(
+            [sys.executable, "-c", code],
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        log(f"could not start the spool flusher: {e}")
+
+
+# --- Delivery ---
+
+
+def _post_otlp(
+    url: str,
+    body: bytes,
+    headers: dict,
+    label: str,
+    record_failure: bool = True,
+    scale_timeout: bool = False,
+) -> _PostResult:
+    """POST an encoded OTLP payload and keep the circuit breaker up to date.
+
+    The backend counts as unreachable, opening or extending the circuit, on a
+    transport error, on a gateway error (502/503/504) and on any 5xx that took
+    longer than the fast-failure threshold; any other HTTP answer means it is
+    up. A whole turn goes out as one payload at Stop, so a stale keep-alive
+    reset is retried once, but only when the circuit is closed, no failure is
+    recent, and the failure was fast: a timeout or a slow handshake reset is
+    not retried. After an open window the first call is the probe: it renews
+    the window while it runs so concurrent hooks keep spooling instead of
+    probing too. The probe, and every send within the cap window after a
+    failure, gets a short timeout and no retry. A live send always keeps that
+    cap (it spools on failure anyway); the flusher passes ``scale_timeout`` so
+    a big body gets time for its size, up to the normal timeout.
+    ``record_failure=False`` leaves the circuit alone on failure.
     """
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     timeout = _send_timeout()
+    state = _circuit_read(url)
+    half_open = state.open_until > 0
+    cautious = half_open or (state.last_failure_at > 0 and time.time() - state.last_failure_at < _BACKOFF_CAP_S)
+    if cautious:
+        extra = max(len(body) - _SMALL_BODY_BYTES, 0) / _BODY_BYTES_PER_S if scale_timeout else 0.0
+        timeout = min(timeout, _PROBE_TIMEOUT_S + extra)
+    if half_open:
+        _circuit_write(url, state._replace(open_until=time.time() + timeout + 1))
     for attempt in (1, 2):
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return 200 <= resp.status < 300
+                status = resp.status
+            _circuit_record_success(url, state, cautious)
+            if half_open:
+                log(f"{label} reachable again")
+            if 200 <= status < 300:
+                return _PostResult(True)
+            return _PostResult(False, http_status=status)
         except urllib.error.HTTPError as e:
+            slow = time.monotonic() - started >= _FAST_FAILURE_S
             try:
                 detail = e.read().decode("utf-8", errors="replace")
             except Exception:
                 detail = ""
             error(f"{label} send failed: HTTP {e.code}: {detail or e.reason}")
-            return False
+            if e.code in _GATEWAY_ERRORS or (e.code >= 500 and slow):
+                reason = f"HTTP {e.code}"
+                _record_failure(url, label, reason, record_failure)
+                return _PostResult(False, http_status=e.code, transport_error=reason)
+            _circuit_record_success(url, state, cautious)
+            return _PostResult(False, http_status=e.code)
         except Exception as e:
-            if attempt == 1:
+            if attempt == 1 and not cautious and time.monotonic() - started < _FAST_FAILURE_S:
                 log(f"{label} send retry after: {e}")
                 continue
-            error(f"{label} send failed: {e}")
-            return False
-    return False
+            reason = str(e) or type(e).__name__
+            _record_failure(url, label, reason, record_failure)
+            return _PostResult(False, transport_error=reason)
+    return _PostResult(False, transport_error="unknown")
 
 
 def _extract_span_name(span_dict: dict) -> str:
@@ -691,6 +1241,70 @@ def _extract_span_name(span_dict: dict) -> str:
         return span_dict["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"]
     except (KeyError, IndexError, TypeError):
         return "unknown"
+
+
+def _resolve_route(span_dict: dict) -> Optional[tuple[dict, str]]:
+    """Resolve this process's backend into ``(route, api_key)``; None (logged) if there is none.
+
+    ``route`` is everything needed to deliver except the credential: target,
+    OTLP URL, project name and space id. It is what the spool stores.
+    """
+    backend = resolve_backend(span_dict)
+    target = backend["target"]
+
+    if target == "phoenix":
+        endpoint = backend["endpoint"]
+        # Tolerate endpoints configured as the full OTLP URL (Phoenix's
+        # PHOENIX_COLLECTOR_ENDPOINT convention) — avoid /v1/traces/v1/traces.
+        endpoint = endpoint.rstrip("/")
+        if endpoint.endswith("/v1/traces"):
+            endpoint = endpoint[: -len("/v1/traces")]
+        route = {
+            "target": "phoenix",
+            "url": f"{endpoint}/v1/traces",
+            "project": backend["project_name"],
+            "space_id": "",
+        }
+        return route, backend.get("api_key", "")
+    if target == "arize":
+        endpoint = backend.get("endpoint", "otlp.arize.com:443")
+        # Normalize endpoint to HTTPS URL for HTTP/JSON transport
+        if endpoint.startswith("http://") or endpoint.startswith("https://"):
+            url = f"{endpoint.rstrip('/')}/v1/traces"
+        else:
+            url = f"https://{endpoint}/v1/traces"
+        route = {
+            "target": "arize",
+            "url": url,
+            "project": backend["project_name"],
+            "space_id": backend.get("space_id", ""),
+        }
+        return route, backend["api_key"]
+    error("No backend configured (set PHOENIX_ENDPOINT or ARIZE_API_KEY+ARIZE_SPACE_ID)")
+    return None
+
+
+def _build_request(span_dict: dict, route: dict, api_key: str) -> tuple[str, bytes, dict, str]:
+    """Build ``(url, body, headers, label)`` for a route and a credential."""
+    url = route["url"]
+    project = route["project"]
+    if route["target"] == "phoenix":
+        # Phoenix's OTLP HTTP endpoint only accepts binary protobuf.
+        payload = _inject_openinference_project_resource_attr(span_dict, project_name=project)
+        headers = {"Content-Type": "application/x-protobuf"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return url, otlp_json_to_protobuf(payload), headers, "Phoenix"
+
+    # Inject arize.project.name into span attributes (required by Arize)
+    arize_payload = _inject_arize_project_name(span_dict, project_name=project)
+    arize_payload = _inject_arize_project_type(arize_payload)
+    headers = {
+        "Content-Type": "application/json",
+        "authorization": f"Bearer {api_key}",
+        "space_id": route["space_id"],
+    }
+    return url, json.dumps(arize_payload).encode("utf-8"), headers, "Arize"
 
 
 def send_span(span_dict: dict) -> bool:
@@ -702,7 +1316,20 @@ def send_span(span_dict: dict) -> bool:
     ``~/.arize/harness/config.json``. If neither path yields a complete
     backend, the span is dropped and an error is logged.
 
-    Never raises. Returns True on success, False on failure.
+    When the backend is unreachable (transport failure, gateway error, or its
+    circuit is open after one) the span is written to the disk spool with its
+    routing, and a detached flusher delivers it once the backend answers again.
+
+    Never raises. Returns True when the span was delivered **or durably
+    spooled**, False when it was neither (no backend, an HTTP error from the
+    backend, a spool that could not be written, or no flock to flush with).
+
+    Spooled counts as True on purpose: callers treat False as "not exported,
+    keep the pending state and export it again later" (Claude Code keeps the
+    turn's buffered state and re-exports it at the next Stop, async-subagent
+    descriptors stay until they export). A spooled span is already queued for
+    delivery with its original ids and timestamps, so False would export it a
+    second time and duplicate the turn; True lets the caller acknowledge it.
     """
     try:
         if env.dry_run:
@@ -712,51 +1339,27 @@ def send_span(span_dict: dict) -> bool:
         if env.verbose:
             log(f"span payload: {json.dumps(span_dict)}")
 
-        backend = resolve_backend(span_dict)
-        target = backend["target"]
-
-        if target == "phoenix":
-            project = backend["project_name"]
-            endpoint = backend["endpoint"]
-            api_key = backend.get("api_key", "")
-            # Tolerate endpoints configured as the full OTLP URL (Phoenix's
-            # PHOENIX_COLLECTOR_ENDPOINT convention) — avoid /v1/traces/v1/traces.
-            endpoint = endpoint.rstrip("/")
-            if endpoint.endswith("/v1/traces"):
-                endpoint = endpoint[: -len("/v1/traces")]
-            url = f"{endpoint}/v1/traces"
-            # Phoenix's OTLP HTTP endpoint only accepts binary protobuf.
-            payload = _inject_openinference_project_resource_attr(span_dict, project_name=project)
-            body = otlp_json_to_protobuf(payload)
-            headers = {"Content-Type": "application/x-protobuf"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            return _post_otlp(url, body, headers, "Phoenix")
-        elif target == "arize":
-            project = backend["project_name"]
-            endpoint = backend.get("endpoint", "otlp.arize.com:443")
-            api_key = backend["api_key"]
-            space_id = backend.get("space_id", "")
-
-            # Inject arize.project.name into span attributes (required by Arize)
-            payload = _inject_arize_project_name(span_dict, project_name=project)
-            payload = _inject_arize_project_type(payload)
-
-            # Normalize endpoint to HTTPS URL for HTTP/JSON transport
-            if endpoint.startswith("http://") or endpoint.startswith("https://"):
-                url = f"{endpoint.rstrip('/')}/v1/traces"
-            else:
-                url = f"https://{endpoint}/v1/traces"
-
-            headers = {
-                "Content-Type": "application/json",
-                "authorization": f"Bearer {api_key}",
-                "space_id": space_id,
-            }
-            return _post_otlp(url, json.dumps(payload).encode("utf-8"), headers, "Arize")
-        else:
-            error("No backend configured (set PHOENIX_ENDPOINT or ARIZE_API_KEY+ARIZE_SPACE_ID)")
+        resolved = _resolve_route(span_dict)
+        if resolved is None:
             return False
+        route, api_key = resolved
+        url = route["url"]
+        # Encode first: a span that cannot be encoded is not worth spooling (the flusher could never send it).
+        request = _build_request(span_dict, route, api_key)
+
+        if _circuit_open_for(url) > 0:
+            log(f"{route['target']} circuit open; spooling span")
+            return _spool_span(span_dict, route)
+
+        result = _post_otlp(*request)
+        if result.ok:
+            digest = _route_digest(route)
+            if _spool_nonempty(digest):
+                _launch_flusher(digest)
+            return True
+        if result.transport_failed:
+            return _spool_span(span_dict, route)
+        return False
     except Exception as e:
         error(f"send_span failed: {e}")
         return False

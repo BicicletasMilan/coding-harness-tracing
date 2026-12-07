@@ -1165,7 +1165,8 @@ class TestSendSpan:
         }
         mock_urlopen.side_effect = Exception("connection refused")
 
-        assert send_span(self._SAMPLE_SPAN) is False
+        # A transport failure is spooled for later delivery, which counts as accepted.
+        assert send_span(self._SAMPLE_SPAN) is True
 
     _PHOENIX = {"target": "phoenix", "endpoint": "http://phoenix:6006", "api_key": "", "project_name": "default"}
 
@@ -1196,7 +1197,7 @@ class TestSendSpan:
         mock_resolve.return_value = self._PHOENIX
         mock_urlopen.side_effect = OSError("connection reset")
 
-        assert send_span(self._SAMPLE_SPAN) is False
+        assert send_span(self._SAMPLE_SPAN) is True  # spooled, see tests/core/test_resilient_send.py
         assert mock_urlopen.call_count == 2
 
     @mock.patch("core.common.resolve_backend")
@@ -1289,7 +1290,7 @@ class TestSendSpan:
     @mock.patch("core.common.resolve_backend")
     @mock.patch("core.common.urllib.request.urlopen")
     def test_arize_send_failure(self, mock_urlopen, mock_resolve, monkeypatch):
-        """Arize send returns False on network error."""
+        """Arize send spools on network error and reports it as accepted."""
         monkeypatch.delenv("ARIZE_DRY_RUN", raising=False)
         monkeypatch.delenv("ARIZE_VERBOSE", raising=False)
 
@@ -1302,7 +1303,7 @@ class TestSendSpan:
         }
         mock_urlopen.side_effect = urllib.error.URLError("connection refused")
 
-        assert send_span(self._SAMPLE_SPAN) is False
+        assert send_span(self._SAMPLE_SPAN) is True
 
     @mock.patch("core.common.resolve_backend")
     @mock.patch("core.common.urllib.request.urlopen")
