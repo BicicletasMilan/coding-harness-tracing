@@ -20,14 +20,14 @@ Timestamps come from opencode's own millisecond clocks (`message.time.created` /
 opencode is fundamentally different from every other harness in this repo: extensions are [plugins](https://opencode.ai/docs/plugins/) that opencode loads **in-process** inside its Bun runtime — there is no per-event subprocess and no stdin payload. The integration is split into two pieces:
 
 1. **TypeScript plugin shim** (`~/.config/opencode/plugin/arize-tracing.ts`). A bridge. On `message.updated` (assistant completed) and `session.idle` it pulls authoritative session snapshots through the SDK. Completed `task` parts are followed to their child sessions through `state.metadata.sessionId`; child lifecycle events are suppressed as independent roots and exported with their parent snapshot instead.
-2. **Python snapshot reconciler** (`arize-hook-opencode`). Reads the snapshot, reconstructs `Turn → LLM → TOOL → AGENT → child LLM`, and emits only new spans using stable IDs durably reserved under keys derived from message IDs, `callID`, and session IDs. Same-session hook processes are serialized to make dedup safe across concurrent lifecycle events.
+2. **Python snapshot reconciler** (`arize-harness hook opencode`). Reads the snapshot, reconstructs `Turn → LLM → TOOL → AGENT → child LLM`, and emits only new spans using stable IDs durably reserved under keys derived from message IDs, `callID`, and session IDs. Same-session hook processes are serialized to make dedup safe across concurrent lifecycle events.
 
 Snapshots repeat across firings — that's what dedup is for. There is no streaming-chunk forwarding.
 
 ## Setup
 The installer prompts for your backend (Phoenix or Arize AX) and project name, writes credentials to `~/.arize/harness/config.json`, and copies the plugin shim into `~/.config/opencode/plugin/arize-tracing.ts`. opencode auto-discovers plugins in that directory ([config docs](https://opencode.ai/docs/config/)) — no `opencode.json` edit is required. Spans are sent directly to the backend from the reconciler — no separate buffer/collector service is required.
 
-Pass `--with-skills` to also symlink the `manage-opencode-tracing` skill into the current directory's `.agents/skills/` so coding agents in this workspace can help manage opencode tracing configuration.
+Pass `--with-skills` to also copy the `manage-opencode-tracing` skill into the current directory's `.agents/skills/` so coding agents in this workspace can help manage opencode tracing configuration.
 
 ### Remote setup
 

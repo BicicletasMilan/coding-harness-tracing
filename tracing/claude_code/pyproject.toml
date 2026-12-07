@@ -1,6 +1,6 @@
 [project]
 name = "claude-code-tracing"
-version = "1.0.4+bm.6"
+version = "1.0.4+bm.8"
 requires-python = ">=3.9"
 dependencies = []
 

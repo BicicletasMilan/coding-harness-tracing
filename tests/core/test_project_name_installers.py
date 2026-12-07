@@ -1,6 +1,5 @@
 import importlib
 import json
-from pathlib import Path
 
 import pytest
 
@@ -43,11 +42,10 @@ def test_ax_project_default_is_persisted_and_reinstall_is_preserved(
 
     monkeypatch.setattr("core.config.CONFIG_FILE", str(config_file))
     monkeypatch.setattr("core.setup.CONFIG_FILE", config_file)
-    monkeypatch.setattr(module, "prompt_project_name", prompt_project_name)
-    monkeypatch.setattr(module, "prompt_user_id", lambda: "")
+    monkeypatch.setattr("core.setup.prompt_project_name", prompt_project_name)
+    monkeypatch.setattr("core.setup.prompt_user_id", lambda: "")
     monkeypatch.setattr(
-        module,
-        "prompt_backend",
+        "core.setup.prompt_backend",
         lambda *args, **kwargs: (
             "arize",
             {"endpoint": "otlp.arize.com:443", "api_key": "key", "space_id": "space"},
@@ -62,9 +60,10 @@ def test_ax_project_default_is_persisted_and_reinstall_is_preserved(
     if module_name == "tracing.codex.install":
         monkeypatch.setattr(module, "CONFIG_FILE", config_file)
         monkeypatch.setattr(module, "get_codex_home", lambda: tmp_path / ".codex")
-        monkeypatch.setattr(module, "venv_bin", lambda name: Path("/tmp") / name)
+        monkeypatch.setattr(module, "hook_argv", lambda harness, event: ["/tmp/arize-harness", "hook", harness, event])
     for name in side_effects:
-        monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
+        # True: _codex_toml_apply reports whether notify was registered.
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: True)
     monkeypatch.setenv("ARIZE_NONINTERACTIVE", "1")
     monkeypatch.setenv("ARIZE_PROJECT_NAME", "inherited-project")
     monkeypatch.delenv("ARIZE_USER_ID", raising=False)
@@ -72,12 +71,16 @@ def test_ax_project_default_is_persisted_and_reinstall_is_preserved(
     module.install(**install_kwargs)
 
     config = json.loads(config_file.read_text())
-    assert config["harnesses"][harness_name]["project_name"] == "harness/alice@example.com"
+    assert config["harnesses"][harness_name]["project_name"] == f"{harness_name}/alice@example.com"
     assert config["harnesses"]["other"] == {"project_name": "keep", "target": "phoenix"}
     assert config["user_id"] == "alice@example.com"
 
     config["harnesses"][harness_name]["project_name"] = "saved-project"
     config_file.write_text(json.dumps(config))
+    # A non-interactive re-run replaces the saved backend, so it needs one named.
+    monkeypatch.setenv("ARIZE_BACKEND", "arize")
+    monkeypatch.setenv("ARIZE_API_KEY", "key")
+    monkeypatch.setenv("ARIZE_SPACE_ID", "space")
     module.install(**install_kwargs)
 
     reinstalled = json.loads(config_file.read_text())

@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 # The hook command string install.py should write into config.json.
-FAKE_VENV_BIN = Path("/fake/venv/bin/arize-hook-devin")
-HOOK_CMD = str(FAKE_VENV_BIN)
+# What hook_command_for() gives a uv tool install at /fake/bin.
+HOOK_CMD = "'/fake/bin/arize-harness' hook devin"
 
 
 @pytest.fixture(autouse=True)
-def _mock_venv_bin(monkeypatch):
-    """Make venv_bin() always return our fake path."""
-    monkeypatch.setattr("tracing.devin.install.venv_bin", lambda name: FAKE_VENV_BIN)
+def _mock_hook_command(monkeypatch):
+    """Make hook_command_for() always return our fake command."""
+    monkeypatch.setattr("tracing.devin.install.hook_command_for", lambda *args, **kwargs: HOOK_CMD)
 
 
 @pytest.fixture(autouse=True)
@@ -459,7 +458,7 @@ class TestUninstallEntryPoint:
 
         calls = {}
         monkeypatch.setattr(install_mod, "remove_harness_entry", lambda name: calls.__setitem__("remove", name))
-        monkeypatch.setattr(install_mod, "unlink_skills", lambda name: calls.__setitem__("unlink", name))
+        monkeypatch.setattr(install_mod, "remove_harness_files", lambda name: calls.__setitem__("files", name))
 
         config_file.parent.mkdir(parents=True, exist_ok=True)
         config_file.write_text(json.dumps({"version": 1}))
@@ -470,4 +469,4 @@ class TestUninstallEntryPoint:
         data = json.loads(config_file.read_text())
         assert "hooks" not in data
         assert data["version"] == 1
-        assert calls == {"remove": "devin", "unlink": "devin"}
+        assert calls == {"remove": "devin", "files": "devin"}

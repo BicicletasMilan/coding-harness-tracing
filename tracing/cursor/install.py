@@ -5,22 +5,21 @@ from __future__ import annotations
 import json
 import sys
 
-from core.config import get_value, load_config
+from core.config import load_config, write_text_if_changed
 from core.setup import (
     INSTALL_DIR,
+    configure_harness_backend,
     dry_run,
     ensure_harness_installed,
     ensure_shared_runtime,
+    filter_our_hooks,
+    hook_command_for,
     info,
-    merge_harness_entry,
-    prompt_backend,
+    install_skills,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    symlink_skills,
-    unlink_skills,
-    venv_bin,
+    remove_harness_files,
     write_logging_config,
 )
 from tracing.cursor.constants import (
@@ -35,7 +34,8 @@ from tracing.cursor.constants import (
 
 
 def install(with_skills: bool = False) -> None:
-    """Install Cursor tracing: configure backend, register hooks, optionally symlink skills."""
+    """Install Cursor tracing: configure backend, register hooks, optionally copy skills."""
+    backend = preflight_backend_replacement(HARNESS_NAME)
     if not ensure_harness_installed(DISPLAY_NAME, home_subdir=HARNESS_HOME, bin_name=HARNESS_BIN):
         info("Aborted.")
         return
@@ -51,21 +51,7 @@ def install(with_skills: bool = False) -> None:
 
     # If this harness has no entry yet, prompt for backend; otherwise just update project_name.
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{HARNESS_NAME}")
-    if not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            from core.setup import write_config
-
-            write_config(target, credentials, HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(HARNESS_NAME, project_name)
+    configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
     # subsequent harness installs reuse what the first wizard wrote.
@@ -77,15 +63,15 @@ def install(with_skills: bool = False) -> None:
 
     _register_cursor_hooks()
     if with_skills:
-        symlink_skills(HARNESS_NAME)
+        install_skills(HARNESS_NAME)
     info(f"Cursor tracing installed ({HOOKS_FILE})")
 
 
 def uninstall() -> None:
-    """Remove Cursor tracing hooks, harness entry, and skill symlinks."""
+    """Remove Cursor tracing hooks, harness entry, and skills."""
     _unregister_cursor_hooks()
     remove_harness_entry(HARNESS_NAME)
-    unlink_skills(HARNESS_NAME)
+    remove_harness_files(HARNESS_NAME)
     info("Cursor tracing uninstalled")
 
 
@@ -107,23 +93,28 @@ def _load_hooks() -> dict:
 def _save_hooks(data: dict) -> None:
     """Write hooks dict as formatted JSON with trailing newline."""
     HOOKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    HOOKS_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    write_text_if_changed(HOOKS_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def _register_cursor_hooks() -> None:
     """Add hook entries for all HOOK_EVENTS to ~/.cursor/hooks.json.
 
-    For each event, ensure an entry with ``command == venv_bin(HOOK_BIN_NAME)``
-    exists — skip if already there.  Merges with existing entries without
-    duplicating.  Honors dry_run().
+    Replaces our older entries and never duplicates ours. Honors dry_run().
     """
     data = _load_hooks()
     hooks = data["hooks"]
-    hook_cmd = str(venv_bin(HOOK_BIN_NAME))
+    hook_cmd = hook_command_for(HARNESS_NAME, HOOK_BIN_NAME)
+
+    for event in list(hooks):
+        if event not in HOOK_EVENTS and isinstance(hooks[event], list):
+            hooks[event] = filter_our_hooks(hooks[event], HARNESS_NAME)
+            if not hooks[event]:
+                del hooks[event]
 
     for event in HOOK_EVENTS:
         event_list = hooks.setdefault(event, [])
-        already = any(h.get("command") == hook_cmd for h in event_list)
+        event_list[:] = filter_our_hooks(event_list, HARNESS_NAME, keep=hook_cmd)
+        already = any(isinstance(h, dict) and h.get("command") == hook_cmd for h in event_list)
         if not already:
             event_list.append({"command": hook_cmd})
 
@@ -148,11 +139,11 @@ def _unregister_cursor_hooks() -> None:
     if not hooks:
         return
 
-    hook_cmd = str(venv_bin(HOOK_BIN_NAME))
-
     for event in list(hooks.keys()):
         event_list = hooks[event]
-        filtered = [h for h in event_list if h.get("command") != hook_cmd]
+        if not isinstance(event_list, list):
+            continue
+        filtered = filter_our_hooks(event_list, HARNESS_NAME)
         if filtered:
             hooks[event] = filtered
         else:

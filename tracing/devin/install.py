@@ -16,25 +16,24 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Optional
 
-from core.config import get_value, load_config
+from core.config import load_config, write_text_if_changed
 from core.setup import (
     INSTALL_DIR,
+    configure_harness_backend,
     dry_run,
     ensure_harness_installed,
     ensure_shared_runtime,
     err,
+    filter_our_nested_hooks,
+    hook_command_for,
     info,
-    merge_harness_entry,
-    prompt_backend,
+    install_skills,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    symlink_skills,
-    unlink_skills,
-    venv_bin,
-    write_config,
+    remove_harness_files,
     write_logging_config,
 )
 from tracing.devin.constants import (
@@ -57,6 +56,7 @@ HOOK_TIMEOUT = 30
 
 def install(with_skills: bool = False) -> None:
     """Install Devin tracing: configure backend, register the SessionEnd hook."""
+    backend = preflight_backend_replacement(HARNESS_NAME)
     if not ensure_harness_installed(DISPLAY_NAME, home_subdir=HARNESS_HOME, bin_name=HARNESS_BIN):
         info("Aborted.")
         return
@@ -71,19 +71,7 @@ def install(with_skills: bool = False) -> None:
         state_dir.mkdir(parents=True, exist_ok=True)
 
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{HARNESS_NAME}")
-    if not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            write_config(target, credentials, HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(HARNESS_NAME, project_name)
+    configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     if (config.get("logging") if config else None) is None:
         logging_block = prompt_content_logging()
@@ -93,23 +81,23 @@ def install(with_skills: bool = False) -> None:
 
     _register_hooks()
 
-    info(f"Devin tracing installed.\n" f"  Hooks registered in: {CONFIG_FILE}\n")
+    info(f"Devin tracing installed.\n  Hooks registered in: {CONFIG_FILE}\n")
 
-    # This harness ships no skills yet; only symlink if a skills dir exists.
+    # This harness ships no skills yet; only copy if a skills dir exists.
     if with_skills and _skills_dir_exists():
-        symlink_skills(HARNESS_NAME)
+        install_skills(HARNESS_NAME)
 
 
 def uninstall() -> None:
     """Remove our SessionEnd hook from Devin's global config, preserving the rest."""
     _unregister_hooks()
     remove_harness_entry(HARNESS_NAME)
-    unlink_skills(HARNESS_NAME)
+    remove_harness_files(HARNESS_NAME)
     info("Devin tracing uninstalled")
 
 
 def _skills_dir_exists() -> bool:
-    """True when this harness ships a skills directory to symlink."""
+    """True when this harness ships a skills directory to copy."""
     return (Path(__file__).resolve().parent / "skills").is_dir()
 
 
@@ -201,7 +189,7 @@ def _load_config() -> dict:
 
 def _save_config(data: dict) -> None:
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    write_text_if_changed(CONFIG_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def _hook_entry(hook_cmd: str) -> dict:
@@ -217,18 +205,26 @@ def _register_hooks() -> None:
     """
     config = _load_config()
     original = json.dumps(config, sort_keys=True)
-    hook_cmd = str(venv_bin(HOOK_BIN_NAME))
+    hook_cmd = hook_command_for(HARNESS_NAME, HOOK_BIN_NAME)
 
     hooks = config.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         hooks = {}
         config["hooks"] = hooks
 
+    # Clear our old entries from events we no longer register.
+    for event in list(hooks):
+        if event not in HOOK_EVENT_NAMES and isinstance(hooks[event], list):
+            hooks[event] = _without_our_hooks(hooks[event], keep=None)
+            if not hooks[event]:
+                del hooks[event]
+
     for event in HOOK_EVENT_NAMES:
         event_list = hooks.setdefault(event, [])
         if not isinstance(event_list, list):
             event_list = []
             hooks[event] = event_list
+        event_list[:] = _without_our_hooks(event_list, keep=hook_cmd)
         if not any(_matcher_has_command(matcher, hook_cmd) for matcher in event_list):
             event_list.append(_hook_entry(hook_cmd))
 
@@ -261,13 +257,12 @@ def _unregister_hooks() -> None:
     if not isinstance(hooks, dict):
         return
 
-    hook_cmd = str(venv_bin(HOOK_BIN_NAME))
     changed = False
-    for event in HOOK_EVENT_NAMES:
+    for event in list(hooks):
         event_list = hooks.get(event)
         if not isinstance(event_list, list):
             continue
-        filtered = [matcher for matcher in event_list if not _matcher_has_command(matcher, hook_cmd)]
+        filtered = _without_our_hooks(event_list, keep=None)
         if filtered == event_list:
             continue  # our command wasn't present in this event
         changed = True
@@ -285,6 +280,10 @@ def _unregister_hooks() -> None:
         return
     _save_config(config)
     info(f"Cleaned tracing hooks from {CONFIG_FILE}")
+
+
+def _without_our_hooks(event_list: list, keep: Optional[str]) -> list:
+    return filter_our_nested_hooks(event_list, HARNESS_NAME, keep=keep)
 
 
 def _matcher_has_command(matcher: object, hook_cmd: str) -> bool:
