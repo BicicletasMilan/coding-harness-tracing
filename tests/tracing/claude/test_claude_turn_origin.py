@@ -67,6 +67,18 @@ TICKET = '{"ticket": {"id": 7, "title": "algo"}}'
         ("<pasted_content id=2 lines=40>  <hc>t15q is blocked</hc>", {}, ("orchestrator", "t15q")),
         ('<pasted_content id=3><hc from="t3 lead" reach="x">Review</hc>', {}, ("orchestrator", "t3")),
         ('<pasted_content id=4>mira: <hc from="t32">x</hc></pasted_content>', {}, ("human", "")),
+        # Claude Code closes a paste with </pasted_content id="..."> (the id repeats on the closing tag).
+        ('\n\n<pasted_content id="a1">\n<hc from="t7">x</hc>\n</pasted_content id="a1">\n', {}, ("orchestrator", "t7")),
+        # A person commenting after (or before) a pasted hc message wrote that prompt.
+        ('<pasted_content id=1><hc from="t7">x</hc></pasted_content> ¿por qué dice esto?', {}, ("human", "")),
+        (
+            '<pasted_content id="a1">\n<hc from="t7">x</hc>\n</pasted_content id="a1">\n\n¿por qué dice esto?',
+            {},
+            ("human", ""),
+        ),
+        ('<hc from="t7">x</hc> mira esto', {}, ("human", "")),
+        ("<hc>t15q is blocked</hc> y esto?", {}, ("human", "")),
+        ('<hc from="t7">sin cierre, mira esto', {}, ("human", "")),
         ("", {}, ("human", "")),
         (None, {}, ("human", "")),
     ],

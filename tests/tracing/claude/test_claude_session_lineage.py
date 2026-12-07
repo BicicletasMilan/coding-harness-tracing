@@ -11,11 +11,7 @@ import pytest
 from core.common import StateManager
 from tracing.claude_code.hooks import session_lineage
 from tracing.claude_code.hooks.handlers import _handle_session_start, _handle_stop, _handle_stop_failure
-from tracing.claude_code.hooks.session_lineage import (
-    detect_session_lineage,
-    find_launcher_session,
-    session_lineage_attributes,
-)
+from tracing.claude_code.hooks.session_lineage import detect_session_lineage, find_launcher, session_lineage_attributes
 from tracing.claude_code.hooks.turn_origin import cross_session_origin_from
 
 FIXTURE = Path(__file__).parent / "fixtures" / "main_tool_cycle.jsonl"
@@ -58,17 +54,38 @@ def _top_level_table():
 
 
 def _child_table():
+    """claude -p (300) launched from the Bash (200) of another claude (100)."""
+    return {
+        500: ("python3", "/usr/bin/python3", 400, {}),
+        400: ("sh", "/usr/bin/dash", 300, {}),
+        300: (
+            "claude",
+            EXEC,
+            200,
+            {
+                "CLAUDE_CODE_SESSION_ID": MOTHER,
+                "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET,
+                "CLAUDE_CODE_CHILD_SESSION": "1",
+                "HC_TERMINAL_ID": "t4r",
+            },
+        ),
+        200: ("bash", "/usr/bin/bash", 100, {}),
+        100: ("claude", EXEC, 50, {"HC_TERMINAL_ID": "t4r"}),
+        50: ("bash", "/usr/bin/bash", 1, {}),
+    }
+
+
+def _multiplexer_table():
+    """A claude in a tmux/herdr pane: the server, started from a session's Bash, kept that id."""
     table = _top_level_table()
     table[300] = (
         "claude",
         EXEC,
         200,
-        {
-            "CLAUDE_CODE_SESSION_ID": MOTHER,
-            "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET,
-            "CLAUDE_CODE_CHILD_SESSION": "1",
-        },
+        {"CLAUDE_CODE_SESSION_ID": MOTHER, "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET, "HC_TERMINAL_ID": "t4r"},
     )
+    table[200] = ("bash", "/usr/bin/bash", 150, {})
+    table[150] = ("tmux: server", "/usr/bin/tmux", 1, {"CLAUDE_CODE_SESSION_ID": MOTHER})
     return table
 
 
@@ -108,8 +125,69 @@ def test_claude_p_child_with_a_launcher():
     assert attrs["session.messaging_socket"] != MOTHER_SOCKET
 
 
+def test_child_does_not_take_the_launchers_terminal():
+    """HC_TERMINAL_ID is inherited by a claude -p child: it would name the launcher's terminal."""
+    hc = mock.Mock(return_value={"parent": "t1x"})
+    attrs = _detect(_child_table(), hc=hc)
+    assert attrs["session.is_child"] is True
+    assert "session.hc_terminal" not in attrs
+    assert "session.hc_parent_terminal" not in attrs
+    hc.assert_not_called()
+
+
+def test_multiplexer_pane_claude_is_not_a_child():
+    """A claude in a tmux pane carries the id of the session that started the server, but no
+    claude runs above it: it is a top-level session (and keeps its terminal)."""
+    attrs = _detect(_multiplexer_table())
+    assert attrs["session.is_child"] is False
+    assert "session.parent_id" not in attrs
+    assert attrs["session.hc_terminal"] == "t4r"
+    assert attrs["session.messaging_socket"] == OWN_SOCKET
+
+
+def test_launcher_must_have_a_claude_above_within_the_hop_limit():
+    table = _child_table()
+    # Eleven shells between the child and the claude above it: past the limit of 10 hops it is not confirmed.
+    chain = {200 + i: ("sh", "/bin/sh", 201 + i, {}) for i in range(0, 11)}
+    chain[211] = ("claude", EXEC, 1, {})
+    table[300] = (*table[300][:2], 200, table[300][3])
+    table.update(chain)
+    assert _detect(table)["session.is_child"] is False
+    table[205] = ("claude", EXEC, 206, {})  # within the limit
+    assert _detect(table)["session.is_child"] is True
+
+
+def test_unreadable_proc_above_the_claude_leaves_the_parent_unknown():
+    table = _child_table()
+    del table[200]
+    assert "session.is_child" not in _detect(table)
+
+
+def test_mother_found_by_a_version_named_binary_beside_execpath():
+    table = _child_table()
+    table[100] = ("node", "/home/u/.local/share/claude/versions/2.1.300", 50, {})
+    assert _detect(table)["session.is_child"] is True
+
+
+def test_binary_beside_a_launcher_execpath_is_not_a_claude():
+    """With EXECPATH=/usr/bin/claude, bash in /usr/bin must not count as the claude above."""
+    table = _child_table()
+    env = {**HOOK_ENV, "CLAUDE_CODE_EXECPATH": "/usr/bin/claude"}
+    table[100] = ("bash", "/usr/bin/bash", 50, {})
+    attrs = _detect(table, environ=env)
+    assert attrs["session.is_child"] is False
+
+
+def test_hook_socket_equal_to_the_initial_one_is_dropped():
+    """If the hook environment still carries the launcher's socket, it is not this session's."""
+    env = {**HOOK_ENV, "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET}
+    attrs = _detect(_child_table(), environ=env)
+    assert attrs["session.is_child"] is True
+    assert "session.messaging_socket" not in attrs
+
+
 def test_launcher_equal_to_own_session_is_not_a_child():
-    table = _top_level_table()
+    table = _child_table()
     table[300] = ("claude", EXEC, 200, {"CLAUDE_CODE_SESSION_ID": OWN})
     attrs = _detect(table)
     assert attrs["session.is_child"] is False
@@ -204,7 +282,7 @@ def test_unreadable_comm_stops_the_walk():
 
 def test_hop_limit_without_a_claude():
     table = {pid: ("sh", "/bin/sh", pid - 1, {}) for pid in range(2, 60)}
-    assert find_launcher_session(OWN, environ=HOOK_ENV, start_pid=58, **FakeProc(table).readers()) is None
+    assert find_launcher(OWN, environ=HOOK_ENV, start_pid=58, **FakeProc(table).readers()) is None
 
 
 def test_reader_raising_is_swallowed():
@@ -380,9 +458,28 @@ def test_session_start_recomputes_on_resume(mock_resolve, state):
     assert session_lineage_attributes(state) == LINEAGE
 
 
-def test_session_start_prints_nothing(mock_resolve, state, capsys):
+def test_session_start_failure_drops_the_previous_lineage(mock_resolve, state):
+    state.set("session_lineage", json.dumps(LINEAGE))
+    with mock.patch.object(session_lineage, "detect_session_lineage", side_effect=RuntimeError("boom")):
+        _handle_session_start({"session_id": OWN, "source": "resume"})
+    assert state.get("session_lineage") is None
+
+
+def test_session_start_prints_nothing(monkeypatch, mock_resolve, state, capsys):
+    """Runs the real detection against injected doubles, never the machine's /proc or hc."""
+    proc = FakeProc(_child_table())
+    for name, reader in proc.readers().items():
+        monkeypatch.setattr(session_lineage, "_" + name.replace("read_environ", "read_proc_environ"), reader)
+    monkeypatch.setattr(session_lineage.os, "getpid", lambda: 500)
+    monkeypatch.setattr(session_lineage, "_hc_get", mock.Mock(return_value={"parent": "t1x"}))
+    for key, value in HOOK_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(session_lineage.sys, "platform", "linux")
     _handle_session_start({"session_id": OWN, "source": "startup"})
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    stored = session_lineage_attributes(state)
+    assert stored["session.parent_id"] == MOTHER and stored["session.messaging_socket"] == OWN_SOCKET
 
 
 # ---------------------------------------------------------------------------

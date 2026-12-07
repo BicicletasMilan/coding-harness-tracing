@@ -34,6 +34,7 @@ _HC_WORKER_RE = re.compile(r"<hc>\s*(t[0-9a-z]+)(?=\s|<|$)")
 _HC_SENDER_RE = re.compile(r"^(?:[\w-]+/)?t[0-9a-z]+$")
 # A long ``hc send`` reaches Claude Code as pasted text: ``<pasted_content ...>`` then the message.
 _PASTED_OPEN_RE = re.compile(r"<pasted_content\b[^>]*>\s*")
+_PASTED_CLOSE_RE = re.compile(r"</pasted_content\b[^>]*>$")
 # The sender's messaging socket in ``from="uds:/run/user/1000/cc-socks/123.sock"``.
 # A strict path shape: anything else (a name, a URL, ``..`` segments) is dropped.
 _SOCKET_PATH_RE = re.compile(r"^/(?:[\w.-]+/)*[\w.-]+\.sock$")
@@ -47,18 +48,30 @@ def _tag_attrs(prompt: str) -> Dict[str, str]:
 
 
 def _hc_message(text: str) -> Tuple[bool, str, str]:
-    """``(is_hc_message, worker, sender)`` for a prompt that starts with an hc tag.
+    """``(is_hc_message, worker, sender)`` for a prompt that IS an hc message.
 
-    Sees through a leading ``<pasted_content ...>`` tag. ``worker`` is the terminal in a
-    ``<hc>t15q ...</hc>`` note about a child; ``sender`` is the validated terminal of
-    ``<hc from="...">`` (``""`` when invalid). A pasted block with other content is not hc.
+    The hc block must make up the whole prompt: a leading ``<pasted_content ...>`` tag (and its
+    closing tag, which Claude Code writes as ``</pasted_content id="...">``) is looked through,
+    but text after the closing ``</hc>`` means a person wrote around a pasted message, and that
+    prompt is theirs. ``worker`` is the terminal in a ``<hc>t15q ...</hc>`` note about a child;
+    ``sender`` is the validated terminal of ``<hc from="...">`` (``""`` when invalid). An
+    unclosed ``<hc>`` note keeps counting (hc notes were recognised so before ``from=``), an
+    unclosed ``<hc from=...>`` does not.
     """
     pasted = _PASTED_OPEN_RE.match(text)
     body = text[pasted.end() :] if pasted else text
+    body = body.rstrip()
+    if pasted:
+        closing = _PASTED_CLOSE_RE.search(body)
+        if closing:
+            body = body[: closing.start()].rstrip()
+    closed = body.endswith("</hc>")
     if body.startswith("<hc>"):
+        if "</hc>" in body and not closed:
+            return False, "", ""
         match = _HC_WORKER_RE.match(body)
         return True, (match.group(1) if match else ""), ""
-    if body.startswith("<hc") and body[3:4].isspace():
+    if body.startswith("<hc") and body[3:4].isspace() and closed:
         tokens = _tag_attrs(body).get("from", "").split()
         sender = tokens[0] if tokens and _HC_SENDER_RE.match(tokens[0]) else ""
         return True, "", sender
@@ -68,8 +81,10 @@ def _hc_message(text: str) -> Tuple[bool, str, str]:
 def hc_sender_terminal(prompt: Optional[str]) -> str:
     """The sending terminal of an ``<hc from="...">`` message, else ``""``.
 
-    Matches the ``session.hc_terminal`` of the sender, so a consumer can join the turn
-    to the session that wrote it.
+    Joins to the ``session.hc_terminal`` of the sender, comparing only the ``tNN`` part:
+    ``from="machine/t7"`` carries a remote prefix that ``session.hc_terminal="t7"`` lacks.
+    ``tNN`` ids repeat across machines and over time, so the ETL must also match ``user.id``
+    and a time window.
     """
     return _hc_message((prompt or "").lstrip())[2]
 
@@ -130,7 +145,9 @@ def cross_session_origin_from(prompt: Optional[str]) -> str:
     """Socket path of the session that sent a ``<cross-session-message>``, else ``""``.
 
     Matches the ``session.messaging_socket`` of the sender, so a consumer can join
-    the turn to the sending session. Only a well-formed ``uds:`` socket path counts.
+    the turn to the sending session. Socket paths embed a pid and repeat across machines
+    and over time: the ETL must also match ``user.id`` and a time window. Only a
+    well-formed ``uds:`` socket path counts.
     """
     text = (prompt or "").lstrip()
     if not text.startswith("<cross-session-message"):

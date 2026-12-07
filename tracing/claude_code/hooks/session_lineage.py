@@ -11,7 +11,8 @@ Attributes (omitted when unknown):
                               A turn that arrives as a ``<cross-session-message>``
                               carries the sender's socket (``turn.origin_from``).
 ``session.attended``          ``CLAUDE_CODE_SESSION_ATTENDED`` (a person is at it).
-``session.hc_terminal``       ``HC_TERMINAL_ID`` (the hc terminal that runs it).
+``session.hc_terminal``       ``HC_TERMINAL_ID`` (the hc terminal that runs it). Omitted for
+                              a child: the variable is inherited from its launcher.
 ``session.hc_parent_terminal`` ``parent`` of ``hc get <terminal>``: the terminal
                               that created this one. A terminal made by ``hc run``
                               does not inherit the creator's session environment, so
@@ -33,7 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 HC_TIMEOUT_S = 1.0
 MAX_PARENT_HOPS = 10
@@ -105,45 +106,96 @@ def _hc_get(terminal_id: str) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def find_launcher_session(
+_VERSIONED_BINARY_RE = re.compile(r"^\d+(?:\.\d+)+")
+
+
+def _is_claude_process(comm: Optional[str], exe: Optional[str], execpath: str) -> bool:
+    """A Claude Code process: ``comm`` is ``claude``, or its binary sits beside ``CLAUDE_CODE_EXECPATH``.
+
+    The directory match is limited to version-named binaries (``.../versions/2.1.337``): a
+    launcher installed as ``/usr/bin/claude`` must not make every binary in ``/usr/bin`` count.
+    """
+    if comm == "claude":
+        return True
+    if not execpath or not exe:
+        return False
+    if exe == execpath:
+        return True
+    return os.path.dirname(exe) == os.path.dirname(execpath) and bool(_VERSIONED_BINARY_RE.match(os.path.basename(exe)))
+
+
+def find_launcher(
     own_session_id: str,
     *,
     environ: Mapping[str, str],
     start_pid: Optional[int] = None,
-    read_environ: Callable[[int], Optional[Dict[str, str]]] = _read_proc_environ,
-    read_ppid: Callable[[int], Optional[int]] = _read_ppid,
-    read_comm: Callable[[int], Optional[str]] = _read_comm,
-    read_exe: Callable[[int], Optional[str]] = _read_exe,
+    read_environ: Optional[Callable[[int], Optional[Dict[str, str]]]] = None,
+    read_ppid: Optional[Callable[[int], Optional[int]]] = None,
+    read_comm: Optional[Callable[[int], Optional[str]]] = None,
+    read_exe: Optional[Callable[[int], Optional[str]]] = None,
     max_hops: int = MAX_PARENT_HOPS,
-) -> Optional[str]:
-    """Walk up from this process to the first ``claude`` and return its launcher's session id.
+) -> Optional[Tuple[str, str]]:
+    """Walk up from this process to the first ``claude``; ``(launcher_session_id, initial_socket)``.
 
-    Returns ``""`` when that ``claude`` is a top-level one (it has no
-    ``CLAUDE_CODE_SESSION_ID`` of its own in its initial environment, or it equals
-    this session's), and None when no ``claude`` was found or ``/proc`` is unreadable.
+    ``launcher_session_id`` is the ``CLAUDE_CODE_SESSION_ID`` in that ``claude``'s INITIAL
+    environment, but only when it names another session AND another ``claude`` process runs
+    above it (same hop limit). Otherwise it is ``""``: a tmux or herdr server started from a
+    session's Bash keeps that session's id in its environment, so every ``claude`` opened in
+    its panes would otherwise look like a child of it. ``initial_socket`` is the
+    ``CLAUDE_CODE_MESSAGING_SOCKET`` of that initial environment (``""`` when absent).
+
+    Returns None when no ``claude`` is found or ``/proc`` cannot be read along the way.
     """
+    read_environ = read_environ or _read_proc_environ
+    read_ppid = read_ppid or _read_ppid
+    read_comm = read_comm or _read_comm
+    read_exe = read_exe or _read_exe
     execpath = environ.get("CLAUDE_CODE_EXECPATH", "")
+
+    def is_claude(pid: int) -> Optional[bool]:
+        comm = read_comm(pid)
+        if comm is None:
+            return None
+        return _is_claude_process(comm, read_exe(pid), execpath)
+
     pid = os.getpid() if start_pid is None else start_pid
     for _ in range(max_hops):
         if pid <= 1:
             return None
-        comm = read_comm(pid)
-        if comm is None:
+        found = is_claude(pid)
+        if found is None:
             return None
-        exe = read_exe(pid)
-        if comm == "claude" or (execpath and exe == execpath):
-            initial = read_environ(pid)
-            if initial is None:
-                return None
-            launcher = initial.get("CLAUDE_CODE_SESSION_ID", "")
-            if launcher and launcher != own_session_id and _SESSION_ID_RE.match(launcher):
-                return launcher
-            return ""
+        if found:
+            break
         parent = read_ppid(pid)
         if parent is None:
             return None
         pid = parent
-    return None
+    else:
+        return None
+
+    initial = read_environ(pid)
+    if initial is None:
+        return None
+    socket_path = initial.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+    launcher = initial.get("CLAUDE_CODE_SESSION_ID", "")
+    if not (launcher and launcher != own_session_id and _SESSION_ID_RE.match(launcher)):
+        return "", socket_path
+
+    # The id could be stale: confirm that a live ``claude`` is above this one.
+    above = read_ppid(pid)
+    for _ in range(max_hops):
+        if above is None:
+            return None
+        if above <= 1:
+            return "", socket_path
+        found = is_claude(above)
+        if found is None:
+            return None
+        if found:
+            return launcher, socket_path
+        above = read_ppid(above)
+    return "", socket_path
 
 
 def detect_session_lineage(
@@ -151,17 +203,42 @@ def detect_session_lineage(
     *,
     environ: Optional[Mapping[str, str]] = None,
     platform: Optional[str] = None,
-    hc_get: Callable[[str], Optional[dict]] = _hc_get,
+    hc_get: Optional[Callable[[str], Optional[dict]]] = None,
     **proc_readers: Any,
 ) -> Dict[str, Any]:
-    """The ``session.*`` lineage attributes for this session; unknown ones are left out."""
+    """The ``session.*`` lineage attributes for this session; unknown ones are left out.
+
+    A ``claude -p`` child inherits ``HC_TERMINAL_ID`` from its launcher, so for a child
+    the terminal attributes would describe the LAUNCHER's terminal: they are omitted and
+    ``hc`` is not called. Likewise a messaging socket equal to the one in the ``claude``
+    process's initial environment is the launcher's, not this session's, and is dropped.
+
+    The ETL must compare terminals by their ``tNN`` part only (``turn.origin_from`` can be
+    ``machine/tNN``) and always join on ``user.id`` plus a time window: ``tNN`` ids and
+    ``.../cc-socks/<pid>.sock`` paths repeat across machines and over time.
+    """
     attrs: Dict[str, Any] = {}
     environ = os.environ if environ is None else environ
     platform = sys.platform if platform is None else platform
+    hc_get = hc_get or _hc_get
+
+    is_child = False
+    initial_socket = ""
+    try:
+        if platform.startswith("linux") and session_id:
+            found = find_launcher(session_id, environ=environ, **proc_readers)
+            if found is not None:
+                launcher, initial_socket = found
+                is_child = bool(launcher)
+                attrs["session.is_child"] = is_child
+                if is_child:
+                    attrs["session.parent_id"] = launcher
+    except Exception:
+        pass
 
     try:
         socket_path = environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
-        if _SOCKET_RE.match(socket_path):
+        if _SOCKET_RE.match(socket_path) and socket_path != initial_socket:
             attrs["session.messaging_socket"] = socket_path
         attended = environ.get("CLAUDE_CODE_SESSION_ATTENDED", "").strip()
         if attended in ("0", "1"):
@@ -169,36 +246,34 @@ def detect_session_lineage(
     except Exception:
         pass
 
-    try:
-        terminal = environ.get("HC_TERMINAL_ID", "")
-        if _HC_ID_RE.match(terminal):
-            attrs["session.hc_terminal"] = terminal
-            data = hc_get(terminal)
-            parent = data.get("parent") if data else None
-            if isinstance(parent, str) and _HC_ID_RE.match(parent):
-                attrs["session.hc_parent_terminal"] = parent
-    except Exception:
-        pass
-
-    try:
-        if platform.startswith("linux") and session_id:
-            launcher = find_launcher_session(session_id, environ=environ, **proc_readers)
-            if launcher is not None:
-                attrs["session.is_child"] = bool(launcher)
-                if launcher:
-                    attrs["session.parent_id"] = launcher
-    except Exception:
-        pass
+    if not is_child:
+        try:
+            terminal = environ.get("HC_TERMINAL_ID", "")
+            if _HC_ID_RE.match(terminal):
+                attrs["session.hc_terminal"] = terminal
+                data = hc_get(terminal)
+                parent = data.get("parent") if data else None
+                if isinstance(parent, str) and _HC_ID_RE.match(parent):
+                    attrs["session.hc_parent_terminal"] = parent
+        except Exception:
+            pass
 
     return attrs
 
 
 def record_session_lineage(state: Any, session_id: str) -> None:
-    """Detect the lineage and store it in the session state; never raises."""
+    """Detect the lineage and store it in the session state; never raises.
+
+    On failure the previous lineage is deleted, so that a resumed session does not keep
+    the one of an earlier SessionStart.
+    """
     try:
         state.set(_LINEAGE_STATE_KEY, json.dumps(detect_session_lineage(session_id)))
     except Exception:
-        pass
+        try:
+            state.delete(_LINEAGE_STATE_KEY)
+        except Exception:
+            pass
 
 
 def session_lineage_attributes(state: Any) -> Dict[str, Any]:
