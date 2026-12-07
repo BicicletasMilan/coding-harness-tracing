@@ -606,20 +606,24 @@ def _defer_stop(state, input_json: dict) -> bool:
         "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
         f"from {__name__} import deferred_stop; deferred_stop()"
     )
+    # getattr: these flags exist only on Windows, which mypy cannot see elsewhere.
+    # Windows detaches with creationflags; POSIX with start_new_session. Each is
+    # a no-op on the other platform (0 / False).
+    creationflags = 0
     if os.name == "nt":
-        detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-    else:
-        detach = {"start_new_session": True}
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     try:
         worker = subprocess.Popen(
             [sys.executable, "-c", code],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            **detach,
+            creationflags=creationflags,
+            start_new_session=os.name != "nt",
         )
-        worker.stdin.write(payload.encode("utf-8"))
-        worker.stdin.close()
+        if worker.stdin is not None:
+            worker.stdin.write(payload.encode("utf-8"))
+            worker.stdin.close()
     except (OSError, ValueError) as exc:
         error(f"Stop: could not start the deferred export, exporting now: {exc}")
         state.delete(_DEFERRED_STOP_KEY)
@@ -712,7 +716,8 @@ def _turn_extent(transcript: Path, start_line: int, final_text: str) -> "tuple[i
     Without a final record in the transcript the turn runs to its end.
     """
     final_text = final_text.strip()
-    end_line, seen = start_line, set()
+    end_line = start_line
+    seen: "set[str]" = set()
     final: "tuple[int, set[str]] | None" = None
     try:
         with open(transcript, "rb") as f:
@@ -735,6 +740,7 @@ def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start
     """Open the turn Claude Code runs next for the queued prompts the ended turn did not take."""
     if input_json.get("hook_event_name") not in ("Stop", "StopFailure") or not state.get(_QUEUED_PROMPTS_KEY):
         return
+    taken: "set[str]"
     if transcript is None:
         next_line, taken = start_line, set()
     else:

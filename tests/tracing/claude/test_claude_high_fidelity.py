@@ -13,10 +13,10 @@ from unittest import mock
 from core.common import StateManager, get_timestamp_ms
 from core.event_model import EventGraph, EventStatus, ToolEvent, TurnEvent
 from tracing.claude_code.hooks.handlers import (
-    _buffer_subagent,
     _DEFERRED_STOP_KEY,
     _QUEUED_PROMPTS_KEY,
     _QUEUED_TURN_PROMPT_ID,
+    _buffer_subagent,
     _cleanup_pending_subagents,
     _handle_post_tool_use,
     _handle_post_tool_use_failure,
