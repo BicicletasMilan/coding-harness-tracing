@@ -10,11 +10,7 @@ import pytest
 
 from core.common import StateManager
 from tracing.claude_code.hooks import session_lineage
-from tracing.claude_code.hooks.handlers import (
-    _handle_session_start,
-    _handle_stop,
-    _handle_stop_failure,
-)
+from tracing.claude_code.hooks.handlers import _handle_session_start, _handle_stop, _handle_stop_failure
 from tracing.claude_code.hooks.session_lineage import (
     detect_session_lineage,
     find_launcher_session,
@@ -67,7 +63,11 @@ def _child_table():
         "claude",
         EXEC,
         200,
-        {"CLAUDE_CODE_SESSION_ID": MOTHER, "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET, "CLAUDE_CODE_CHILD_SESSION": "1"},
+        {
+            "CLAUDE_CODE_SESSION_ID": MOTHER,
+            "CLAUDE_CODE_MESSAGING_SOCKET": MOTHER_SOCKET,
+            "CLAUDE_CODE_CHILD_SESSION": "1",
+        },
     )
     return table
 
@@ -189,7 +189,9 @@ def test_unreadable_proc_omits_parent_fields():
     proc = FakeProc(_child_table())
     readers = proc.readers()
     readers["read_environ"] = lambda pid: None
-    attrs = detect_session_lineage(OWN, environ=HOOK_ENV, platform="linux", hc_get=lambda t: None, start_pid=500, **readers)
+    attrs = detect_session_lineage(
+        OWN, environ=HOOK_ENV, platform="linux", hc_get=lambda t: None, start_pid=500, **readers
+    )
     assert "session.is_child" not in attrs and "session.parent_id" not in attrs
     assert attrs["session.messaging_socket"] == OWN_SOCKET
 
@@ -327,7 +329,9 @@ def _stop_failure():
     _handle_stop_failure({"session_id": OWN, "error": "rate_limit", "error_details": "x"})
 
 
-@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"])
+@pytest.mark.parametrize(
+    "stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"]
+)
 def test_root_span_carries_the_lineage(stop, mock_resolve, captured_spans, state):
     _open_turn(state)
     stop()
@@ -336,13 +340,17 @@ def test_root_span_carries_the_lineage(stop, mock_resolve, captured_spans, state
         assert root[key] == value, key
 
 
-@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"])
+@pytest.mark.parametrize(
+    "stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"]
+)
 def test_root_span_without_lineage_has_no_session_lineage_keys(stop, mock_resolve, captured_spans, state):
     _open_turn(state)
     state.delete("session_lineage")
     stop()
     root = _root(captured_spans)
-    assert not any(k.startswith(("session.messaging", "session.hc", "session.is_child", "session.parent")) for k in root)
+    assert not any(
+        k.startswith(("session.messaging", "session.hc", "session.is_child", "session.parent")) for k in root
+    )
 
 
 @pytest.mark.parametrize("raw", ["not json", "[1]", ""])
@@ -407,7 +415,9 @@ def test_cross_session_origin_from(prompt, expected):
     assert cross_session_origin_from(prompt) == expected
 
 
-@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"])
+@pytest.mark.parametrize(
+    "stop", [_stop_legacy, _stop_high_fidelity, _stop_failure], ids=["legacy", "high_fidelity", "stop_failure"]
+)
 def test_origin_from_on_a_cross_session_root_span(stop, mock_resolve, captured_spans, state):
     _open_turn(state, _cross("uds:/run/user/1000/cc-socks/1227576.sock"))
     stop()
