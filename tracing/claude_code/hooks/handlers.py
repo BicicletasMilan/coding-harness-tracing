@@ -475,6 +475,9 @@ def _handle_user_prompt_submit(input_json: dict) -> None:
         log("UserPromptSubmit: prompt queued behind the running turn")
         return
 
+    # A compaction that never finished must not leak into the next one.
+    _clear_compact_state(state)
+
     # Retry a retained turn before starting a new one.  A failed export keeps the
     # old state intact so observations and stable span IDs can be retried later.
     if prev_trace_id:
@@ -1832,39 +1835,69 @@ def _handle_session_end(input_json: dict) -> None:
     gc_stale_state_files()
 
 
+_COMPACT_KEYS = (
+    "compact_start_time",
+    "compact_trigger",
+    "compact_trace_id",
+    "compact_parent_span_id",
+)
+
+
+def _clear_compact_state(state) -> None:
+    """Drop any pending compaction state (e.g. from a compaction that never finished)."""
+    for key in _COMPACT_KEYS:
+        state.delete(key)
+
+
+def _compact_trigger(raw) -> str:
+    """Bound the trigger to a fixed set: it ends up in the span name and an attribute."""
+    return raw if raw in ("manual", "auto") else "unknown"
+
+
 def _handle_pre_compact(input_json: dict) -> None:
-    """Handle PreCompact: record start time of compaction event."""
+    """Handle PreCompact: record the start of the compaction and whether it is mid-turn.
+
+    Only an automatic compaction inside a live turn belongs to that turn. A manual
+    /compact never runs mid-turn, and current_trace_id outlives its turn during a
+    deferred Stop and after an interrupted turn, so those compactions are exported
+    as their own root span (see _handle_post_compact).
+    """
     state = resolve_session(input_json)
+    _clear_compact_state(state)
     state.set("compact_start_time", str(get_timestamp_ms()))
-    trigger = input_json.get("trigger", "")
-    if trigger:
-        state.set("compact_trigger", trigger)
+    raw_trigger = input_json.get("trigger", "")
+    if raw_trigger:
+        state.set("compact_trigger", _compact_trigger(raw_trigger))
+
+    trace_id = state.get("current_trace_id")
+    if raw_trigger == "auto" and trace_id and not state.get(_DEFERRED_STOP_KEY):
+        state.set("compact_trace_id", trace_id)
+        state.set("compact_parent_span_id", state.get("current_trace_span_id") or "")
 
 
 def _handle_post_compact(input_json: dict) -> None:
     """Handle PostCompact: emit a CHAIN span describing the compaction.
 
-    Skip emission when compaction fires between turns (no `current_trace_id`).
-    An orphan compact span in its own trace is hard to correlate in Arize;
-    matches the permission_denied/notification guard pattern.
+    The span is a child of the turn that PreCompact recorded, provided that turn is
+    still the current one. Any other compaction is exported as a standalone root span
+    in a new trace.
     """
     state = resolve_session(input_json)
     session_id = state.get("session_id")
     if session_id is None:
         return
 
-    trace_id = state.get("current_trace_id")
-    if trace_id is None:
-        # Compaction between turns. Clean up pending state, no span emitted.
-        state.delete("compact_start_time")
-        state.delete("compact_trigger")
-        return
-
     start_time = state.get("compact_start_time") or str(get_timestamp_ms())
     end_time = str(get_timestamp_ms())
-    trigger = input_json.get("trigger") or state.get("compact_trigger") or "unknown"
+    trigger = _compact_trigger(input_json.get("trigger") or state.get("compact_trigger"))
 
-    parent = state.get("current_trace_span_id") or ""
+    compact_trace_id = state.get("compact_trace_id")
+    if compact_trace_id and compact_trace_id == state.get("current_trace_id"):
+        trace_id = compact_trace_id
+        parent = state.get("compact_parent_span_id") or ""
+    else:
+        trace_id = generate_trace_id()
+        parent = ""
 
     attrs = {
         "session.id": session_id,
@@ -1889,8 +1922,7 @@ def _handle_post_compact(input_json: dict) -> None:
     )
     send_span(span)
 
-    state.delete("compact_start_time")
-    state.delete("compact_trigger")
+    _clear_compact_state(state)
 
 
 # ---------------------------------------------------------------------------

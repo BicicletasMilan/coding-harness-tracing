@@ -10,9 +10,22 @@
 # (set automatically by Claude Code for plugin hooks).
 set -e
 
-HOOK_NAME="${1:?usage: run-hook <entry-point-name>}"
-PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:?CLAUDE_PLUGIN_ROOT not set}"
-DATA_DIR="${CLAUDE_PLUGIN_DATA:?CLAUDE_PLUGIN_DATA not set}"
+# Never exit non-zero from here: for PreCompact, exit 2 blocks compaction.
+HOOK_NAME="${1:-}"
+if [ -z "$HOOK_NAME" ]; then
+    echo "[arize] usage: run-hook <entry-point-name>; tracing skipped" >&2
+    exit 0
+fi
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-}"
+if [ -z "$PLUGIN_ROOT" ]; then
+    echo "[arize] CLAUDE_PLUGIN_ROOT not set; tracing skipped" >&2
+    exit 0
+fi
+DATA_DIR="${CLAUDE_PLUGIN_DATA:-}"
+if [ -z "$DATA_DIR" ]; then
+    echo "[arize] CLAUDE_PLUGIN_DATA not set; tracing skipped" >&2
+    exit 0
+fi
 VENV_DIR="$DATA_DIR/venv"
 MARKER="$DATA_DIR/.bootstrap.sha256"
 BOOTSTRAP_SCRIPT="$PLUGIN_ROOT/scripts/run-hook"
