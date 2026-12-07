@@ -16,6 +16,7 @@ import core.common as common
 from core.common import send_span
 
 URL = "http://phoenix:6006/v1/traces"
+ROUTE = {"target": "phoenix", "url": URL, "project": "p", "space_id": ""}
 PHOENIX = {"target": "phoenix", "endpoint": "http://phoenix:6006", "api_key": "sk-secret-key", "project_name": "p"}
 
 
@@ -74,10 +75,16 @@ def _spool():
     return common._spool_files()
 
 
+def _names():
+    return [
+        json.loads(p.read_text())["span"]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] for p in _spool()
+    ]
+
+
 def _expire_circuit():
     """Move the open window into the past, as if the backoff had elapsed."""
-    failures, _ = common._circuit_read(URL)
-    common._circuit_write(URL, failures, time.time() - 1)
+    state = common._circuit_read(URL)
+    common._circuit_write(URL, state._replace(open_until=time.time() - 1))
 
 
 class TestCircuitBreaker:
@@ -102,7 +109,7 @@ class TestCircuitBreaker:
         urlopen.side_effect = _http_error(500)
         assert send_span(_span()) is False
         assert common._circuit_open_for(URL) == 0
-        assert common._circuit_read(URL) == (0, 0.0)
+        assert common._circuit_read(URL) == common._Circuit()
         assert _spool() == []
         assert urlopen.call_count == 1
 
@@ -122,7 +129,7 @@ class TestCircuitBreaker:
         urlopen.side_effect = [OSError("stale keep-alive"), _ok()]
         assert send_span(_span()) is True
         assert urlopen.call_count == 2
-        assert common._circuit_read(URL) == (0, 0.0)
+        assert common._circuit_read(URL) == common._Circuit()
         assert _spool() == []
 
     def test_backoff_doubles_and_is_capped(self):
@@ -134,15 +141,15 @@ class TestCircuitBreaker:
     def test_probe_after_window_has_no_retry_and_short_timeout(self, urlopen, popen):
         urlopen.side_effect = OSError("down")
         send_span(_span())
-        failures_before, _ = common._circuit_read(URL)
+        failures_before = common._circuit_read(URL).failures
         _expire_circuit()
         urlopen.reset_mock()
         assert send_span(_span()) is True
         assert urlopen.call_count == 1  # half-open: no retry
         assert urlopen.call_args.kwargs["timeout"] == common._PROBE_TIMEOUT_S
-        failures_after, open_until = common._circuit_read(URL)
-        assert failures_after == failures_before + 1
-        assert open_until > time.time()
+        after = common._circuit_read(URL)
+        assert after.failures == failures_before + 1
+        assert after.open_until > time.time()
 
     def test_probe_lease_makes_concurrent_hooks_spool(self, urlopen, popen):
         urlopen.side_effect = OSError("down")
@@ -166,7 +173,9 @@ class TestCircuitBreaker:
         urlopen.side_effect = None
         urlopen.return_value = _ok()
         assert send_span(_span()) is True
-        assert common._circuit_read(URL) == (0, 0.0)
+        state = common._circuit_read(URL)
+        assert (state.failures, state.open_until) == (0, 0.0)
+        assert common._circuit_open_for(URL) == 0
 
     def test_open_log_line_once_per_window(self, urlopen, popen, capsys):
         urlopen.side_effect = OSError("down")
@@ -199,7 +208,10 @@ class TestSpool:
         content = path.read_text()
         assert "sk-secret-key" not in content
         assert "Authorization" not in content
-        assert json.loads(content)["span"] == _span()
+        entry = json.loads(content)
+        assert entry["span"] == _span()
+        assert entry["route"] == ROUTE
+        assert "api_key" not in entry["route"]
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         assert not [p for p in path.parent.iterdir() if p.name.endswith(".tmp")]
@@ -215,13 +227,12 @@ class TestSpool:
         assert names == ["s2", "s3", "s4"]
 
     def test_size_cap_drops_oldest(self, urlopen, popen, monkeypatch):
-        urlopen.side_effect = OSError("down")
-        send_span(_span("first"))
+        for n in ("n0", "n1", "n2"):
+            assert common._spool_span(_span(n), ROUTE)
         size = _spool()[0].stat().st_size
         monkeypatch.setattr(common, "_SPOOL_MAX_BYTES", size * 2 + 10)
-        for i in range(3):
-            send_span(_span(f"x{i}"))
-        assert 1 <= len(_spool()) <= 2
+        assert common._spool_span(_span("n3"), ROUTE)
+        assert _names() == ["n2", "n3"]
 
     def test_old_entries_are_pruned(self, urlopen, popen):
         urlopen.side_effect = OSError("down")
@@ -234,7 +245,7 @@ class TestSpool:
         assert len(_spool()) == 1
 
     def test_oversized_payload_is_not_spooled(self, urlopen, popen, monkeypatch):
-        monkeypatch.setattr(common, "_SPOOL_MAX_BYTES", 100)
+        monkeypatch.setattr(common, "_SPOOL_MAX_ENTRY_BYTES", 100)
         urlopen.side_effect = OSError("down")
         assert send_span(_span()) is False
         assert _spool() == []
@@ -249,7 +260,7 @@ class TestSpool:
 class TestFlusher:
     def _fill(self, names):
         for n in names:
-            assert common._spool_span(_span(n))
+            assert common._spool_span(_span(n), ROUTE)
             time.sleep(0.002)
 
     def _sent_names(self, urlopen):
@@ -308,7 +319,7 @@ class TestFlusher:
 
     def test_open_circuit_stops_flush_without_network(self, urlopen):
         self._fill(["a"])
-        common._circuit_write(URL, 1, time.time() + 100)
+        common._circuit_write(URL, common._Circuit(1, time.time() + 100, time.time()))
         assert common.flush_spool() == 0
         urlopen.assert_not_called()
 
@@ -346,7 +357,7 @@ class TestFlusher:
 class TestFlusherLaunch:
     @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="launch needs fcntl.flock")
     def test_success_with_spool_launches_detached_flusher(self, urlopen, popen):
-        common._spool_span(_span("pending"))
+        common._spool_span(_span("pending"), ROUTE)
         urlopen.return_value = _ok()
         assert send_span(_span()) is True
         popen.assert_called_once()
@@ -362,14 +373,14 @@ class TestFlusherLaunch:
         popen.assert_not_called()
 
     def test_http_error_does_not_launch(self, urlopen, popen):
-        common._spool_span(_span("pending"))
+        common._spool_span(_span("pending"), ROUTE)
         urlopen.side_effect = _http_error(500)
         send_span(_span())
         popen.assert_not_called()
 
     @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="launch needs fcntl.flock")
     def test_no_second_flusher_while_one_runs(self, urlopen, popen):
-        common._spool_span(_span("pending"))
+        common._spool_span(_span("pending"), ROUTE)
         urlopen.return_value = _ok()
         held = common._try_flush_lock(common._flush_lock_path())
         try:
@@ -378,17 +389,19 @@ class TestFlusherLaunch:
             held.close()
         popen.assert_not_called()
 
-    def test_without_fcntl_flush_is_skipped(self, urlopen, popen, monkeypatch):
+    def test_without_fcntl_nothing_is_spooled(self, urlopen, popen, monkeypatch):
         monkeypatch.setattr(common, "_LOCK_IMPL", "mkdir")
-        common._spool_span(_span("pending"))
-        urlopen.return_value = _ok()
-        assert send_span(_span()) is True
-        popen.assert_not_called()
+        urlopen.side_effect = OSError("down")
+        # Nothing could flush the spool, so the caller keeps its re-export path.
+        assert send_span(_span()) is False
+        assert send_span(_span()) is False  # circuit open: no network, still not spooled
+        assert urlopen.call_count == 2
+        assert _spool() == []
         assert common.flush_spool() == 0
-        assert len(_spool()) == 1
+        popen.assert_not_called()
 
     def test_popen_failure_never_raises(self, urlopen, popen):
-        common._spool_span(_span("pending"))
+        common._spool_span(_span("pending"), ROUTE)
         popen.side_effect = OSError("no fork")
         urlopen.return_value = _ok()
         assert send_span(_span()) is True
@@ -398,3 +411,318 @@ def test_no_real_home_is_touched(tmp_path):
     # The autouse fixture points BASE_DIR at a temp dir.
     assert str(common._delivery_dir("spool")).startswith(str(tmp_path))
     assert Path.home() / ".arize" / "harness" / "spool" != common._delivery_dir("spool")
+
+
+def _spool_with_route(name, route):
+    assert common._spool_span(_span(name), route)
+    time.sleep(0.002)
+
+
+def _json_bodies(monkeypatch):
+    """Make the Phoenix body the payload JSON, so a test can read the project off it."""
+    monkeypatch.setattr(common, "otlp_json_to_protobuf", lambda payload: json.dumps(payload).encode())
+
+
+def _project_of(request):
+    payload = json.loads(request.data)
+    attrs = payload["resourceSpans"][0]["resource"]["attributes"]
+    return [a["value"]["stringValue"] for a in attrs if a["key"] == "openinference.project.name"][0]
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+class TestRouting:
+    """Finding 1: a spooled span goes to the target, URL and project it was stored with."""
+
+    def test_entry_stores_routing_without_credentials(self, urlopen, popen):
+        urlopen.side_effect = OSError("down")
+        send_span(_span())
+        entry = json.loads(_spool()[0].read_text())
+        assert entry["route"] == ROUTE
+        assert "sk-secret-key" not in _spool()[0].read_text()
+
+    def test_flushed_to_the_stored_project_not_the_flushers(self, urlopen, monkeypatch):
+        _json_bodies(monkeypatch)
+        _spool_with_route("a", dict(ROUTE, project="repo-A"))
+        # This flusher's env says project repo-B.
+        monkeypatch.setattr(common, "resolve_backend", lambda span: dict(PHOENIX, project_name="repo-B"))
+        urlopen.return_value = _ok()
+        assert common.flush_spool() == 1
+        assert _project_of(urlopen.call_args.args[0]) == "repo-A"
+        assert _spool() == []
+
+    def test_two_projects_each_land_in_their_own(self, urlopen, monkeypatch):
+        _json_bodies(monkeypatch)
+        _spool_with_route("a", dict(ROUTE, project="repo-A"))
+        _spool_with_route("b", dict(ROUTE, project="repo-B"))
+        urlopen.return_value = _ok()
+        common.flush_spool()
+        assert [_project_of(c.args[0]) for c in urlopen.call_args_list] == ["repo-A", "repo-B"]
+
+    def test_entry_for_another_backend_is_skipped_and_kept(self, urlopen, monkeypatch):
+        _json_bodies(monkeypatch)
+        other = dict(ROUTE, url="http://elsewhere:6006/v1/traces", project="other")
+        _spool_with_route("foreign", other)
+        _spool_with_route("mine", ROUTE)
+        urlopen.return_value = _ok()
+        assert common.flush_spool() == 1  # `continue`, not `break`: the later matching entry still goes
+        assert [c.args[0].full_url for c in urlopen.call_args_list] == [URL]
+        assert _names() == ["foreign"]
+        # A flusher whose env resolves to that backend (and carries its credential) delivers it.
+        monkeypatch.setattr(
+            common,
+            "resolve_backend",
+            lambda span: {
+                "target": "phoenix",
+                "endpoint": "http://elsewhere:6006",
+                "api_key": "other-key",
+                "project_name": "zzz",
+            },
+        )
+        urlopen.reset_mock()
+        assert common.flush_spool() == 1
+        req = urlopen.call_args.args[0]
+        assert req.full_url == "http://elsewhere:6006/v1/traces"
+        assert req.get_header("Authorization") == "Bearer other-key"
+        assert _project_of(req) == "other"  # stored project, not the env's
+        assert _spool() == []
+
+    def test_target_mismatch_is_skipped(self, urlopen):
+        _spool_with_route("a", dict(ROUTE, target="arize", space_id="s"))
+        urlopen.return_value = _ok()
+        assert common.flush_spool() == 0
+        urlopen.assert_not_called()
+        assert len(_spool()) == 1
+
+    def test_arize_entry_keeps_its_space_id(self, urlopen, monkeypatch):
+        arize = {
+            "target": "arize",
+            "endpoint": "otlp.arize.com:443",
+            "api_key": "ak",
+            "space_id": "space-1",
+            "project_name": "env-proj",
+        }
+        monkeypatch.setattr(common, "resolve_backend", lambda span: dict(arize))
+        urlopen.side_effect = OSError("down")
+        send_span(_span())
+        urlopen.reset_mock()
+        urlopen.side_effect = None
+        urlopen.return_value = _ok()
+        monkeypatch.setattr(common, "resolve_backend", lambda span: dict(arize, project_name="other-env"))
+        _expire_circuit_for("https://otlp.arize.com:443/v1/traces")
+        assert common.flush_spool() == 1
+        req = urlopen.call_args.args[0]
+        assert req.get_header("Space_id") == "space-1"
+        assert "env-proj" in req.data.decode()
+
+    def test_skipped_entries_do_not_use_the_file_budget(self, urlopen):
+        for i in range(3):
+            _spool_with_route(f"f{i}", dict(ROUTE, url="http://elsewhere:6006/v1/traces"))
+        _spool_with_route("mine", ROUTE)
+        urlopen.return_value = _ok()
+        assert common.flush_spool(max_files=1) == 1
+
+    def test_unroutable_head_does_not_block(self, urlopen, monkeypatch):
+        _spool_with_route("a", ROUTE)
+        monkeypatch.setattr(common, "resolve_backend", lambda span: {"target": "none", "project_name": ""})
+        assert common.flush_spool() == 0
+        urlopen.assert_not_called()
+        assert len(_spool()) == 1  # kept, skipped with `continue`
+
+    def test_entry_without_route_is_dropped(self, urlopen):
+        directory = common._delivery_dir("spool")
+        common._private_dir(directory)
+        (directory / "00000000000000000001-1-aa.json").write_text(json.dumps({"v": 1, "span": _span()}))
+        common.flush_spool()
+        assert _spool() == []
+
+
+def _expire_circuit_for(url):
+    state = common._circuit_read(url)
+    common._circuit_write(url, state._replace(open_until=time.time() - 1))
+
+
+class TestLockSurvivesPrune:
+    """Finding 2."""
+
+    def test_prune_never_removes_the_lock_or_launch_marker(self, tmp_path):
+        directory = common._delivery_dir("spool")
+        common._private_dir(directory)
+        lock, marker, tmp = directory / ".flush.lock", directory / ".last-launch", directory / ".x.1.tmp"
+        old = time.time() - 10 * 24 * 3600
+        for f in (lock, marker, tmp):
+            f.write_text("")
+            os.utime(f, (old, old))
+        common._spool_prune(directory)
+        assert lock.exists() and marker.exists()
+        assert not tmp.exists()  # orphaned temp files are pruned
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="needs fcntl.flock")
+    def test_a_spool_write_after_an_hour_does_not_let_two_flushers_run(self, urlopen, popen):
+        held = common._try_flush_lock(common._flush_lock_path())
+        old = time.time() - 7200
+        os.utime(common._flush_lock_path(), (old, old))
+        try:
+            assert common._spool_span(_span(), ROUTE)  # prunes
+            assert common._flush_lock_path().exists()
+            assert common._try_flush_lock(common._flush_lock_path()) is None
+        finally:
+            held.close()
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+class TestPoisonAndLaunchLimit:
+    """Finding 3."""
+
+    def _poisoned_backend(self, urlopen, monkeypatch):
+        _json_bodies(monkeypatch)
+
+        def answer(req, timeout=None):
+            if b"poison" in req.data:
+                raise _http_error(500)
+            return _ok()
+
+        urlopen.side_effect = answer
+
+    def test_poison_head_is_dropped_after_n_attempts_and_does_not_block(self, urlopen, monkeypatch, capsys):
+        self._poisoned_backend(urlopen, monkeypatch)
+        _spool_with_route("poison", ROUTE)
+        _spool_with_route("good", ROUTE)
+        assert common.flush_spool() == 1  # good goes out on the first run
+        assert _names() == ["poison"]
+        assert common._entry_attempts(_spool()[0]) == 1
+        for expected in (2, 3, 4):
+            common.flush_spool()
+            assert common._entry_attempts(_spool()[0]) == expected
+        assert common.flush_spool() == 1  # the 5th attempt drops it
+        assert _spool() == []
+        assert "dropping" in capsys.readouterr().err
+
+    def test_attempt_counter_in_the_name_keeps_order(self):
+        path = Path("/x/00000000000000000001-1-aa.json")
+        bumped = common._entry_with_attempts(path, 1)
+        assert bumped.name == "00000000000000000001-1-aa-a1.json"
+        assert common._entry_attempts(bumped) == 1
+        assert common._entry_with_attempts(bumped, 2).name == "00000000000000000001-1-aa-a2.json"
+        assert common._entry_attempts(path) == 0
+
+    def test_launch_is_rate_limited_to_one_per_minute(self, urlopen, popen):
+        common._spool_span(_span("pending"), ROUTE)
+        urlopen.return_value = _ok()
+        send_span(_span())
+        send_span(_span())
+        send_span(_span())
+        assert popen.call_count == 1
+        marker = common._launch_marker_path()
+        old = time.time() - common._FLUSH_LAUNCH_INTERVAL_S - 1
+        os.utime(marker, (old, old))
+        send_span(_span())
+        assert popen.call_count == 2
+
+
+class TestGatewayErrors:
+    """Finding 4."""
+
+    @pytest.mark.parametrize("code", [502, 503, 504])
+    def test_gateway_error_opens_the_circuit_and_spools(self, urlopen, popen, code):
+        urlopen.side_effect = _http_error(code)
+        assert send_span(_span()) is True
+        assert urlopen.call_count == 1  # an HTTP answer is not retried
+        assert common._circuit_open_for(URL) > 0
+        assert len(_spool()) == 1
+        urlopen.reset_mock()
+        assert send_span(_span()) is True
+        urlopen.assert_not_called()
+
+    def test_slow_500_opens_the_circuit(self, urlopen, popen, monkeypatch):
+        monkeypatch.setattr(common, "_FAST_FAILURE_S", 0.05)
+
+        def slow(*a, **k):
+            time.sleep(0.1)
+            raise _http_error(500)
+
+        urlopen.side_effect = slow
+        assert send_span(_span()) is True
+        assert common._circuit_open_for(URL) > 0
+
+    def test_fast_500_does_not(self, urlopen, popen):
+        urlopen.side_effect = _http_error(500)
+        assert send_span(_span()) is False
+        assert common._circuit_open_for(URL) == 0
+        assert _spool() == []
+
+    def test_flusher_stops_on_gateway_error_without_counting_an_attempt(self, urlopen):
+        for n in ("a", "b"):
+            common._spool_span(_span(n), ROUTE)
+            time.sleep(0.002)
+        urlopen.side_effect = _http_error(503)
+        if common._LOCK_IMPL == "fcntl":
+            assert common.flush_spool() == 0
+            assert urlopen.call_count == 1
+            assert [common._entry_attempts(p) for p in _spool()] == [0, 0]
+            assert common._circuit_open_for(URL) > 0
+
+
+class TestSpoolPruneFailure:
+    """Finding 5."""
+
+    def test_prune_failure_after_the_write_still_returns_true(self, monkeypatch):
+        if common._LOCK_IMPL != "fcntl":
+            pytest.skip("spooling needs fcntl")
+        monkeypatch.setattr(common, "_spool_prune", mock.Mock(side_effect=OSError("boom")))
+        assert common._spool_span(_span(), ROUTE) is True
+        assert len(_spool()) == 1
+
+
+class TestFlapping:
+    """Finding 6."""
+
+    def _flap(self, urlopen):
+        urlopen.side_effect = OSError("down")
+        send_span(_span())
+        _expire_circuit()
+        urlopen.side_effect = None
+        urlopen.return_value = _ok()
+        send_span(_span())  # probe succeeds, circuit closes
+        urlopen.reset_mock()
+
+    def test_marker_survives_a_successful_probe_and_count_decays(self, urlopen, popen):
+        urlopen.side_effect = OSError("down")
+        send_span(_span())
+        send_span(_span())
+        _expire_circuit()
+        urlopen.reset_mock()
+        urlopen.side_effect = None
+        urlopen.return_value = _ok()
+        send_span(_span())
+        state = common._circuit_read(URL)
+        assert state.open_until == 0 and state.last_failure_at > 0
+        assert state.failures == 0  # 1 failure, decayed by the success
+
+    def test_send_soon_after_a_flap_uses_probe_timeout_and_no_retry(self, urlopen, popen):
+        self._flap(urlopen)
+        urlopen.return_value = _ok()
+        send_span(_span())
+        assert urlopen.call_args.kwargs["timeout"] == common._PROBE_TIMEOUT_S
+        urlopen.reset_mock()
+        urlopen.side_effect = OSError("down again")
+        assert send_span(_span()) is True
+        assert urlopen.call_count == 1  # a fast failure is not retried within the cap window
+        assert common._circuit_read(URL).failures == 1
+
+    def test_normal_timeout_again_after_the_cap_window(self, urlopen, popen):
+        self._flap(urlopen)
+        state = common._circuit_read(URL)
+        common._circuit_write(URL, state._replace(last_failure_at=time.time() - common._BACKOFF_CAP_S - 5))
+        urlopen.return_value = _ok()
+        send_span(_span())
+        assert urlopen.call_args.kwargs["timeout"] == 60.0
+        assert not common._circuit_file(URL).exists()  # marker expired and cleaned up
+
+
+class TestNoFlock:
+    """Finding 7 (also covered in TestFlusherLaunch)."""
+
+    def test_spool_span_refuses_without_flock(self, monkeypatch):
+        monkeypatch.setattr(common, "_LOCK_IMPL", "mkdir")
+        assert common._spool_span(_span(), ROUTE) is False
+        assert _spool() == []
