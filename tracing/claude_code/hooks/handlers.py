@@ -37,7 +37,7 @@ from .adapter import (
     resolve_transcript_path,
     session_vcs_attributes,
 )
-from .span_renderer import render_event_graph
+from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
 
@@ -606,20 +606,24 @@ def _defer_stop(state, input_json: dict) -> bool:
         "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
         f"from {__name__} import deferred_stop; deferred_stop()"
     )
+    # getattr: these flags exist only on Windows, which mypy cannot see elsewhere.
+    # Windows detaches with creationflags; POSIX with start_new_session. Each is
+    # a no-op on the other platform (0 / False).
+    creationflags = 0
     if os.name == "nt":
-        detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-    else:
-        detach = {"start_new_session": True}
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     try:
         worker = subprocess.Popen(
             [sys.executable, "-c", code],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            **detach,
+            creationflags=creationflags,
+            start_new_session=os.name != "nt",
         )
-        worker.stdin.write(payload.encode("utf-8"))
-        worker.stdin.close()
+        if worker.stdin is not None:
+            worker.stdin.write(payload.encode("utf-8"))
+            worker.stdin.close()
     except (OSError, ValueError) as exc:
         error(f"Stop: could not start the deferred export, exporting now: {exc}")
         state.delete(_DEFERRED_STOP_KEY)
@@ -712,7 +716,8 @@ def _turn_extent(transcript: Path, start_line: int, final_text: str) -> "tuple[i
     Without a final record in the transcript the turn runs to its end.
     """
     final_text = final_text.strip()
-    end_line, seen = start_line, set()
+    end_line = start_line
+    seen: "set[str]" = set()
     final: "tuple[int, set[str]] | None" = None
     try:
         with open(transcript, "rb") as f:
@@ -735,6 +740,7 @@ def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start
     """Open the turn Claude Code runs next for the queued prompts the ended turn did not take."""
     if input_json.get("hook_event_name") not in ("Stop", "StopFailure") or not state.get(_QUEUED_PROMPTS_KEY):
         return
+    taken: "set[str]"
     if transcript is None:
         next_line, taken = start_line, set()
     else:
@@ -910,13 +916,7 @@ def _buffer_subagent(state, input_json: dict, ended_at_ms: int) -> bool:
 
 
 def _agent_id_from_tool(event: ToolEvent) -> str:
-    if not isinstance(event.output, dict):
-        return ""
-    result = event.output.get("toolUseResult")
-    if not isinstance(result, dict):
-        return ""
-    agent_id = result.get("agentId")
-    return agent_id if isinstance(agent_id, str) else ""
+    return tool_use_result_str(event, "agentId")
 
 
 # Background (async) subagents: the Agent tool returns ``async_launched`` at
@@ -1422,7 +1422,7 @@ def _handle_subagent_start(input_json: dict) -> None:
 
 
 def _handle_subagent_stop(input_json: dict) -> None:
-    """Handle subagent_stop: parse subagent transcript and send CHAIN span."""
+    """Handle subagent_stop: parse subagent transcript and send AGENT span."""
     state = resolve_session(input_json)
     # A background subagent outlives the turn that launched it: export it under
     # that turn's Agent span, even if no turn is open now.
@@ -1485,7 +1485,7 @@ def _handle_subagent_stop(input_json: dict) -> None:
     # Build attributes
     attrs = {
         "session.id": session_id,
-        "openinference.span.kind": "CHAIN",
+        "openinference.span.kind": "AGENT",
         "subagent.id": agent_id,
         "subagent.type": agent_type,
         "llm.model_name": model,
@@ -1501,7 +1501,7 @@ def _handle_subagent_stop(input_json: dict) -> None:
 
     span = build_span(
         f"Subagent: {agent_type}",
-        "CHAIN",
+        "AGENT",
         span_id,
         trace_id,
         parent or "",

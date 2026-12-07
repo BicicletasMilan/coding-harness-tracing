@@ -268,7 +268,7 @@ class TestFailuresNeverBlock:
         assert len(err.strip().splitlines()) == 1
         assert len(log.splitlines()) == 1
 
-    @pytest.mark.parametrize("args", [[], ["nope"], ["hooks", "claude", "stop"], ["claude", "stop"], ["--help"]])
+    @pytest.mark.parametrize("args", [[], ["nope"], ["hooks", "claude", "stop"], ["claude", "stop"], ["-v"]])
     def test_top_level_misuse_logs_usage_without_arguments(self, args, capsys, hook_log) -> None:
         """A hook command missing ``hook`` lands here and its stderr is hidden, so the usage line is logged too."""
         assert cli.main(args) == 0
@@ -522,6 +522,7 @@ class TestStartupImports:
         modules = _modules_loaded_by(["hook", "--list"], "", tmp_path)
         assert not {m for m in modules if m.startswith("tracing")}
         assert "dotenv" not in modules
+        assert "json5" not in modules
         assert "core.setup" not in modules
 
     def test_dispatch_error_imports_no_harness_and_no_common(self, tmp_path) -> None:
@@ -529,6 +530,7 @@ class TestStartupImports:
         assert not {m for m in modules if m.startswith("tracing")}
         assert "core.common" not in modules
         assert "dotenv" not in modules
+        assert "json5" not in modules
 
     def test_claude_hook_imports_only_claude(self, tmp_path) -> None:
         payload = {"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "Stop"}
@@ -536,6 +538,7 @@ class TestStartupImports:
         assert "tracing.claude_code.hooks.handlers" in modules
         assert _other_harness_modules(modules, "claude_code") == set()
         assert "dotenv" not in modules
+        assert "json5" not in modules
         assert "core.setup" not in modules
 
     def test_gemini_hook_imports_only_gemini(self, tmp_path) -> None:
@@ -543,3 +546,4 @@ class TestStartupImports:
         assert "tracing.gemini.hooks.handlers" in modules
         assert _other_harness_modules(modules, "gemini") == set()
         assert "dotenv" not in modules
+        assert "json5" not in modules

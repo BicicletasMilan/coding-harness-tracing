@@ -20,13 +20,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
         with:
+          version: "0.13.5"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
@@ -36,6 +37,149 @@ jobs:
       - name: Run tests
         run: uv run pytest tests/ -m "not slow"
 
+  # The fork keeps the Claude Code plugin on Python 3.9+ (Ubuntu 22.04 ships
+  # 3.10), but the root pyproject requires 3.11 for the arize-harness installer,
+  # so these run with --no-project and only the hook path's tests.
+  hooks-old-python:
+    name: Claude Code hooks (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+          enable-cache: true
+
+      - name: Run Claude Code tests
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with pytest --with pytest-cov --with pytest-timeout
+          --with python-dotenv --with json5
+          python -m pytest tests/tracing/claude --no-cov
+
+  # The Linux and macOS counterpart of windows-offline: builds the wheel and
+  # installs it into a throwaway HOME, with the real install.sh --wheel-dir or
+  # with pip and arize-harness setup. Developers run the same script locally,
+  # so a failure here reproduces with one command.
+  unix-offline:
+    name: Unix offline install (${{ matrix.installer }}, ${{ matrix.os }}, ${{ matrix.harness }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        harness: [claude]
+        installer: [install.sh, arize-harness]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      # Sets UV_PYTHON, which smoke-install.sh also uses for the installed venv.
+      # Wheel download goes through uv, so this job does not need a pip-bearing
+      # interpreter from setup-python.
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+          python-version: "3.11"
+
+      - name: Smoke-test ${{ matrix.installer }}
+        env:
+          SMOKE_INSTALLER: ${{ matrix.installer }}
+        run: scripts/smoke-install.sh ${{ matrix.harness }}
+
+  # The MDM install path: scripts/mdm/macos/install.sh as real root on a
+  # throwaway runner, with the wheel built here. Downloads uv and its Python,
+  # so it is not offline.
+  mdm-macos:
+    name: MDM install smoke test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # Tags, so the wheel gets the version a release build would.
+          fetch-depth: 0
+
+      # Only builds the wheel; install.sh uses the uv it installs itself.
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+          python-version: "3.11"
+
+      - name: Build the wheel
+        run: uv build --wheel --out-dir dist
+
+      - name: Smoke-test the MDM install
+        run: scripts/smoke-mdm-macos.sh dist/*.whl
+
+  # The PyPI install path: uv tool install of the wheel built here, offline.
+  wheel-smoke:
+    name: Wheel smoke test (uv tool install, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # Tags, so the wheel gets the version a release build would.
+          fetch-depth: 0
+
+      # Sets UV_PYTHON, which smoke-wheel.sh installs with.
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+          python-version: "3.11"
+
+      # smoke-wheel.sh never downloads a Python, and the runner may have no 3.11 uv can find.
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Build the wheel and fetch its dependency wheels
+        run: |
+          uv build --wheel --out-dir dist
+          uv run --quiet --no-project --isolated --with pip==26.2.2 \
+            python -m pip download --quiet --disable-pip-version-check --only-binary :all: -d deps dist/*.whl
+          ls -1 dist deps
+
+      - name: Smoke-test the wheel
+        run: scripts/smoke-wheel.sh dist/*.whl deps
+
+  # The same smoke test as unix-offline, in clean distro images. Minimal images
+  # catch tools install.sh assumes exist, such as cmp from diffutils on
+  # fedora:44. Runs scripts/test-in-container.sh with the Podman that ships on
+  # GitHub's Ubuntu runners, so a failure here reproduces locally with the same
+  # command and no Docker Desktop.
+  linux-distro-offline:
+    name: Linux offline install (install.sh --wheel-dir, ${{ matrix.distro }}, claude)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu, fedora]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+
+      - name: Smoke-test install.sh in a clean container
+        env:
+          CONTAINER_ENGINE: podman
+        run: scripts/test-in-container.sh ${{ matrix.distro }} claude
+
   windows-offline:
     name: Windows offline install (install.bat --wheel-dir)
     runs-on: windows-latest
@@ -44,7 +188,7 @@ jobs:
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.9"
+          python-version: "3.11"
 
       # The rest of the suite only reads install.bat as text — cmd does not exist
       # on the Linux runners. This job is the one place the batch actually runs,
@@ -53,9 +197,10 @@ jobs:
       - name: Build a local wheelhouse
         shell: cmd
         run: |
-          python -m pip install --quiet --upgrade pip wheel
+          python -m pip install --isolated --quiet --disable-pip-version-check --no-deps --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+          python -m pip install --quiet wheel
           python -m pip wheel --no-deps -w wheelhouse . || exit /b 1
-          python -m pip download --only-binary :all: --no-deps -d wheelhouse python-dotenv || exit /b 1
+          python -m pip download --only-binary :all: --no-deps -d wheelhouse pip==26.2.2 python-dotenv json5 certifi==2026.10.23 || exit /b 1
           dir /b wheelhouse
 
       # USERPROFILE is what install.bat derives INSTALL_DIR from, so pointing it
@@ -158,7 +303,9 @@ jobs:
           call install.bat claude --non-interactive
           if errorlevel 1 ( echo repo-mode install failed & exit /b 1 )
           if not exist "%USERPROFILE%\.arize\harness\pyproject.toml" ( echo no source tree - repo mode did not fetch & exit /b 1 )
-          call "%USERPROFILE%\.arize\harness\install.bat" status --json
+          REM Run from the clone so status imports its code, not this checkout's.
+          cd /d "%USERPROFILE%\.arize\harness"
+          call install.bat status --json
           if errorlevel 1 ( echo status reported unhealthy after repo-mode install & exit /b 1 )
           echo Repo-mode install and status both fine.
           exit /b 0
@@ -172,6 +319,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+
+      - name: Secure pip
+        run: python -m pip install --isolated --quiet --disable-pip-version-check --no-deps --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
 
       - run: python -m pip install pre-commit
 

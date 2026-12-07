@@ -15,20 +15,19 @@ from __future__ import annotations
 import json
 import sys
 
-from core.config import get_value, load_config
+from core.config import load_config, write_text_if_changed
 from core.setup import (
+    configure_harness_backend,
     dry_run,
     ensure_shared_runtime,
+    filter_our_nested_hooks,
+    hook_command_for,
     info,
-    merge_harness_entry,
-    prompt_backend,
+    is_our_hook_command,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    unlink_skills,
-    venv_bin,
-    write_config,
+    remove_harness_files,
     write_logging_config,
 )
 from tracing.gemini.constants import EVENTS, HARNESS_NAME, HOOK_NAME, HOOK_TIMEOUT_MS
@@ -84,12 +83,21 @@ def _write_settings(data: dict) -> None:
     """Write *data* as pretty-printed JSON to settings.json."""
     path = _settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_text_if_changed(path, json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
 # Install / uninstall hooks in settings.json
 # ---------------------------------------------------------------------------
+
+
+def _is_our_hook(hook: dict) -> bool:
+    """Whether a hook is ours: named ``HOOK_NAME``, or running our command."""
+    return hook.get("name") == HOOK_NAME or is_our_hook_command(hook.get("command"), HARNESS_NAME)
+
+
+def _without_our_blocks(event_list: list) -> list:
+    return filter_our_nested_hooks(event_list, HARNESS_NAME, is_ours=_is_our_hook)
 
 
 def _install_hooks() -> None:
@@ -101,14 +109,18 @@ def _install_hooks() -> None:
     data = _read_settings()
     hooks_map: dict = data.setdefault("hooks", {})
 
+    # Clear our old hooks from events we no longer register.
+    for event in list(hooks_map):
+        if event not in EVENTS and isinstance(hooks_map[event], list):
+            hooks_map[event] = _without_our_blocks(hooks_map[event])
+            if not hooks_map[event]:
+                del hooks_map[event]
+
     for event, entry_point in EVENTS.items():
-        cmd = str(venv_bin(entry_point))
+        cmd = hook_command_for(HARNESS_NAME, entry_point, shell="powershell")
         event_list: list = hooks_map.setdefault(event, [])
 
-        # Remove any existing matcher-block that contains a hook with our name
-        event_list[:] = [
-            block for block in event_list if not any(h.get("name") == HOOK_NAME for h in block.get("hooks", []))
-        ]
+        event_list[:] = _without_our_blocks(event_list)
 
         # Append our block
         event_list.append(
@@ -141,11 +153,11 @@ def _uninstall_hooks() -> None:
     data = _read_settings()
     hooks_map = data.get("hooks", {})
 
-    for event in EVENTS:
+    for event in list(hooks_map):
         event_list = hooks_map.get(event, [])
-        filtered = [
-            block for block in event_list if not any(h.get("name") == HOOK_NAME for h in block.get("hooks", []))
-        ]
+        if not isinstance(event_list, list):
+            continue
+        filtered = _without_our_blocks(event_list)
         if filtered:
             hooks_map[event] = filtered
         else:
@@ -167,23 +179,11 @@ def _uninstall_hooks() -> None:
 
 def install() -> None:
     """Install Gemini tracing hooks and register in config.json."""
+    backend = preflight_backend_replacement(HARNESS_NAME)
     ensure_shared_runtime()
 
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{HARNESS_NAME}")
-
-    if not existing_entry or not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            write_config(target, credentials, HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(HARNESS_NAME, project_name)
+    configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet.
     if (config.get("logging") if config else None) is None:
@@ -202,7 +202,7 @@ def uninstall() -> None:
     _uninstall_hooks()
 
     remove_harness_entry(HARNESS_NAME)
-    unlink_skills(HARNESS_NAME)
+    remove_harness_files(HARNESS_NAME)
     info("Gemini tracing uninstalled")
 
 

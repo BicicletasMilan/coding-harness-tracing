@@ -13,10 +13,10 @@ from unittest import mock
 from core.common import StateManager, get_timestamp_ms
 from core.event_model import EventGraph, EventStatus, ToolEvent, TurnEvent
 from tracing.claude_code.hooks.handlers import (
-    _buffer_subagent,
     _DEFERRED_STOP_KEY,
     _QUEUED_PROMPTS_KEY,
     _QUEUED_TURN_PROMPT_ID,
+    _buffer_subagent,
     _cleanup_pending_subagents,
     _handle_post_tool_use,
     _handle_post_tool_use_failure,
@@ -103,6 +103,36 @@ def test_hook_output_overlay_preserves_transcript_agent_correlation():
     agent_tool = next(event for event in graph.events if getattr(event, "tool_call_id", None) == "tool-agent-1")
     assert agent_tool.output["content"] == "hook-only agent result"
     assert agent_tool.output["toolUseResult"]["agentId"] == "agent-1"
+
+
+def test_transcript_start_line_uses_physical_jsonl_lines(tmp_path: Path):
+    separator = chr(0x2028)
+    transcript = tmp_path / "transcript.jsonl"
+    records = [
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hello"}},
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "message": {"role": "assistant", "content": f"line A{separator}line B"},
+        },
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": "again"}},
+        {"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": "done"}},
+    ]
+    transcript.write_text("\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n")
+    root = TurnEvent(
+        event_id="turn",
+        session_id="session",
+        turn_id="1",
+        sequence=0,
+        started_at_ms=None,
+        ended_at_ms=None,
+        status=EventStatus.RUNNING,
+    )
+
+    graph = parse_claude_transcript(transcript, root, start_line=4)
+
+    assert [event.event_id for event in graph.events] == ["turn"]
+    assert graph.diagnostics == []
 
 
 def test_hook_overlay_is_first_wins_for_duplicate_tool_call_ids():
@@ -282,7 +312,7 @@ def test_real_v2_transcript_is_exported_once_as_correlated_tree(tmp_path: Path):
     assert "parentSpanId" not in spans[0]
     assert spans[2]["parentSpanId"] == spans[1]["spanId"]
     assert spans[4]["parentSpanId"] == spans[3]["spanId"]
-    assert _attrs(spans[0])["openinference.span.kind"] == "CHAIN"
+    assert _attrs(spans[0])["openinference.span.kind"] == "AGENT"
     assert "llm.token_count.total" not in _attrs(spans[0])
     assert _attrs(spans[0])["vcs.ref.head.revision"] == "c0ffee"
     assert _attrs(spans[0])["vcs.ref.head.name"] == "v20"
@@ -473,6 +503,8 @@ def test_foreground_subagent_is_buffered_and_exported_inside_main_tree(tmp_path:
     assert spans[5]["parentSpanId"] == spans[4]["spanId"]
     assert spans[6]["parentSpanId"] == spans[3]["spanId"]
     assert spans[7]["parentSpanId"] == spans[0]["spanId"]
+    assert _attrs(spans[0])["openinference.span.kind"] == "AGENT"
+    assert _attrs(spans[2])["openinference.span.kind"] == "AGENT"
     assert _attrs(spans[3])["openinference.span.kind"] == "AGENT"
     assert _attrs(spans[3])["subagent.id"] == "agent-1"
     assert _attrs(spans[3])["subagent.type"] == "synthetic-explorer"

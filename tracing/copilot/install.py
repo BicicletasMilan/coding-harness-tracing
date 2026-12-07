@@ -16,20 +16,19 @@ import json
 import sys
 from pathlib import Path
 
-from core.config import get_value, load_config
+from core.config import load_config, write_text_if_changed
 from core.setup import (
+    configure_harness_backend,
     dry_run,
     ensure_shared_runtime,
+    filter_our_hooks,
+    hook_command_fields,
     info,
-    merge_harness_entry,
-    prompt_backend,
+    is_our_hook_command,
+    preflight_backend_replacement,
     prompt_content_logging,
-    prompt_project_name,
-    prompt_user_id,
     remove_harness_entry,
-    unlink_skills,
-    venv_bin,
-    write_config,
+    remove_harness_files,
     write_logging_config,
 )
 from tracing.copilot.constants import HARNESS_NAME, HOOK_EVENTS, HOOKS_DIR, HOOKS_FILE
@@ -52,7 +51,7 @@ def _read_json(path: Path) -> dict:
 def _write_json(path: Path, data: dict) -> None:
     """Write *data* as pretty-printed JSON to *path*."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_text_if_changed(path, json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -75,15 +74,29 @@ def _install_hooks(hooks_dir: Path) -> None:
     data = _read_json(filepath)
     hooks_map: dict = data.setdefault("hooks", {})
 
+    # Clear our old entries from events we no longer register.
+    for event in list(hooks_map):
+        if event not in HOOK_EVENTS and isinstance(hooks_map[event], list):
+            hooks_map[event] = filter_our_hooks(hooks_map[event], HARNESS_NAME)
+            if not hooks_map[event]:
+                del hooks_map[event]
+
     for event, entry_point in HOOK_EVENTS.items():
-        cmd = str(venv_bin(entry_point))
+        # Replace our first older entry in place, so the user's ordering is kept.
+        wanted = {"type": "command", **hook_command_fields(HARNESS_NAME, entry_point)}
         event_list: list = hooks_map.setdefault(event, [])
-
-        already = any(h.get("command") == cmd and h.get("type") == "command" for h in event_list)
-        if already:
-            continue
-
-        event_list.append({"type": "command", "command": cmd})
+        placed = False
+        updated = []
+        for entry in event_list:
+            ours = isinstance(entry, dict) and is_our_hook_command(entry.get("command"), HARNESS_NAME)
+            if not ours:
+                updated.append(entry)
+            elif not placed:
+                updated.append(wanted)
+                placed = True
+        if not placed:
+            updated.append(wanted)
+        event_list[:] = updated
 
     _write_json(filepath, data)
 
@@ -101,10 +114,11 @@ def _uninstall_hooks(hooks_dir: Path) -> None:
     data = _read_json(filepath)
     hooks_map = data.get("hooks", {})
 
-    for event, entry_point in HOOK_EVENTS.items():
-        cmd = str(venv_bin(entry_point))
-        event_list = hooks_map.get(event, [])
-        filtered = [h for h in event_list if h.get("command") != cmd]
+    for event in list(hooks_map):
+        event_list = hooks_map[event]
+        if not isinstance(event_list, list):
+            continue
+        filtered = filter_our_hooks(event_list, HARNESS_NAME)
         if filtered:
             hooks_map[event] = filtered
         else:
@@ -124,24 +138,12 @@ def _uninstall_hooks(hooks_dir: Path) -> None:
 
 def install() -> None:
     """Install Copilot tracing hooks (VS Code + CLI) and register in config.json."""
+    backend = preflight_backend_replacement(HARNESS_NAME)
     ensure_shared_runtime()
 
     # If this harness has no backend config yet, prompt; otherwise reuse.
     config = load_config()
-    existing_entry = get_value(config, f"harnesses.{HARNESS_NAME}")
-
-    if not existing_entry or not isinstance(existing_entry, dict) or "target" not in existing_entry:
-        existing_harnesses = config.get("harnesses") if config else None
-        target, credentials = prompt_backend(existing_harnesses)
-        user_id = prompt_user_id()
-        project_name = prompt_project_name(HARNESS_NAME, target, config, user_id)
-        if not dry_run():
-            write_config(target, credentials, HARNESS_NAME, project_name, user_id=user_id)
-        else:
-            info("would write config.json with backend credentials")
-    else:
-        project_name = prompt_project_name(HARNESS_NAME, existing_entry["target"], config)
-        merge_harness_entry(HARNESS_NAME, project_name)
+    configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
     # subsequent harness installs reuse what the first wizard wrote.
@@ -168,7 +170,7 @@ def uninstall() -> None:
     _uninstall_hooks(hooks_dir)
 
     remove_harness_entry(HARNESS_NAME)
-    unlink_skills(HARNESS_NAME)
+    remove_harness_files(HARNESS_NAME)
     info("Copilot tracing uninstalled")
 
 

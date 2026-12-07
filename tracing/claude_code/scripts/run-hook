@@ -58,6 +58,22 @@ bootstrap() {
         return 1
     }
 
+    if [ -x "$VENV_DIR/bin/python" ]; then EXISTING_PYTHON="$VENV_DIR/bin/python"
+    elif [ -x "$VENV_DIR/Scripts/python.exe" ]; then EXISTING_PYTHON="$VENV_DIR/Scripts/python.exe"
+    else EXISTING_PYTHON=""
+    fi
+    if [ -n "$EXISTING_PYTHON" ] && ! "$EXISTING_PYTHON" -c "import sys; assert sys.version_info >= (3, 9)" 2>/dev/null; then
+        echo "[arize] Recreating tracing venv with Python 3.9+..." >&2
+        rm -rf "$VENV_DIR"
+    fi
+    # A venv whose python no longer runs (a broken symlink after the system
+    # Python was upgraded or removed, so `-x` above is false) is not rebuilt by
+    # needs_install: the marker still matches and every hook would exit 127.
+    if [ -d "$VENV_DIR" ] && { [ -z "$EXISTING_PYTHON" ] || ! "$EXISTING_PYTHON" -c "import sys" 2>/dev/null; }; then
+        echo "[arize] Tracing venv has no working Python; recreating it..." >&2
+        rm -rf "$VENV_DIR"
+    fi
+
     if ! needs_install; then
         return 0
     fi
