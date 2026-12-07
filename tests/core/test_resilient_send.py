@@ -774,18 +774,41 @@ def _recent_failure():
 class TestBigBodies:
     """B2 (a), (b), (c)."""
 
-    def test_cautious_timeout_scales_with_body_size(self, urlopen):
+    def test_flusher_timeout_scales_with_body_size(self, urlopen):
         _recent_failure()
         urlopen.return_value = _ok()
-        common._post_otlp(URL, b"x" * 1000, {}, "Phoenix")
-        small = urlopen.call_args.kwargs["timeout"]
-        common._post_otlp(URL, b"x" * 1_000_000, {}, "Phoenix")
-        big = urlopen.call_args.kwargs["timeout"]
-        common._post_otlp(URL, b"x" * 500_000_000, {}, "Phoenix")
-        huge = urlopen.call_args.kwargs["timeout"]
+        timeouts = []
+        for size in (1000, 1_000_000, 500_000_000):
+            common._post_otlp(URL, b"x" * size, {}, "Phoenix", scale_timeout=True)
+            timeouts.append(urlopen.call_args.kwargs["timeout"])
+        small, big, huge = timeouts
         assert small == common._PROBE_TIMEOUT_S
         assert common._PROBE_TIMEOUT_S < big < 60.0
         assert huge == 60.0  # never above the normal timeout
+
+    def test_live_sends_keep_the_probe_cap_whatever_the_size(self, urlopen):
+        _recent_failure()
+        urlopen.return_value = _ok()
+        for size in (1000, 5_000_000, 500_000_000):
+            common._post_otlp(URL, b"x" * size, {}, "Phoenix")
+            assert urlopen.call_args.kwargs["timeout"] == common._PROBE_TIMEOUT_S
+
+    def test_send_span_of_a_huge_span_under_a_recent_failure_uses_the_cap(self, urlopen, popen, monkeypatch):
+        monkeypatch.setattr(common, "otlp_json_to_protobuf", lambda payload: b"x" * 5_000_000)
+        _recent_failure()
+        urlopen.return_value = _ok()
+        send_span(_span())
+        assert urlopen.call_args.kwargs["timeout"] == common._PROBE_TIMEOUT_S
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_flusher_passes_the_scale_flag(self, urlopen, monkeypatch):
+        monkeypatch.setattr(common, "_SMALL_BODY_BYTES", 10)
+        monkeypatch.setattr(common, "_BODY_BYTES_PER_S", 10)
+        _recent_failure()
+        _spool_with_route("big", ROUTE)
+        urlopen.return_value = _ok()
+        common.flush_spool()
+        assert urlopen.call_args.kwargs["timeout"] > common._PROBE_TIMEOUT_S
 
     def test_closed_circuit_uses_the_normal_timeout(self, urlopen):
         urlopen.return_value = _ok()
@@ -821,7 +844,53 @@ class TestBigBodies:
         urlopen.side_effect = OSError("down")
         common.flush_spool()
         assert common._circuit_open_for(URL) > 0
+        # A bare transport error of a small entry is the network's fault: no attempt counted (S5).
+        assert common._entry_attempts(_spool()[0]) == 0
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_small_entry_http_answered_failures_count(self, urlopen):
+        _spool_with_route("small", ROUTE)
+        urlopen.side_effect = _http_error(503)
+        common.flush_spool()
+        assert common._circuit_open_for(URL) > 0
         assert common._entry_attempts(_spool()[0]) == 1
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_network_blips_never_drop_a_small_entry(self, urlopen):
+        _spool_with_route("small", ROUTE)
+        urlopen.side_effect = OSError("blip")
+        for _ in range(common._FLUSH_MAX_ATTEMPTS + 2):
+            _expire_circuit()
+            common.flush_spool()
+        assert len(_spool()) == 1
+        assert common._entry_attempts(_spool()[0]) == 0
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_big_entry_transport_failure_goes_on_to_the_next_entry(self, urlopen, monkeypatch):
+        _json_bodies(monkeypatch)
+        monkeypatch.setattr(common, "_SMALL_BODY_BYTES", 10)
+
+        def answer(req, timeout=None):
+            if b"stuck" in req.data:
+                raise OSError("slow link")
+            return _ok()
+
+        urlopen.side_effect = answer
+        _spool_with_route("stuck", ROUTE)
+        _spool_with_route("fine", ROUTE)
+        assert common.flush_spool() == 1  # continue, not break
+        assert _names() == ["stuck"]
+        assert common._entry_attempts(_spool()[0]) == 1
+        assert common._circuit_read(URL) == common._Circuit()
+
+    @pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+    def test_big_entry_failures_still_respect_the_time_budget(self, urlopen, monkeypatch):
+        monkeypatch.setattr(common, "_SMALL_BODY_BYTES", 10)
+        for n in "abc":
+            _spool_with_route(n, ROUTE)
+        urlopen.side_effect = OSError("slow link")
+        common.flush_spool(max_seconds=0)
+        assert urlopen.call_count == 0
 
 
 class TestEntryNames:
@@ -938,3 +1007,51 @@ def test_clock_set_back_allows_the_launch(urlopen, popen):
     os.utime(marker, (future, future))
     send_span(_span())
     assert popen.call_count == 2
+
+
+@pytest.mark.skipif(common._LOCK_IMPL != "fcntl", reason="flush needs fcntl.flock")
+class TestAuthAttemptCap:
+    """Nit 1."""
+
+    def test_401_entries_are_dropped_after_the_higher_cap(self, urlopen, capsys):
+        _spool_with_route("a", ROUTE)
+        urlopen.side_effect = _http_error(401)
+        for expected in range(1, common._FLUSH_MAX_AUTH_ATTEMPTS):
+            assert common.flush_spool() == 0
+            assert common._entry_attempts(_spool()[0]) == expected
+        assert common.flush_spool() == 1
+        assert _spool() == []
+        assert "failed attempts" in capsys.readouterr().err
+
+    def test_the_cap_is_higher_than_the_normal_one(self):
+        assert common._FLUSH_MAX_AUTH_ATTEMPTS > common._FLUSH_MAX_ATTEMPTS
+
+
+class TestPruneOldFormats:
+    """Nit 3."""
+
+    def test_prune_drops_names_not_in_the_current_format(self):
+        directory = common._delivery_dir("spool")
+        common._private_dir(directory)
+        old = [
+            "00000000000000000001-1-aa.json",  # first layout: no digest, no "r"
+            "00000000000000000001-1-aa-a2.json",  # first layout with a counter
+            "00000000000000000001-abcd1234-1-ra1b2c3-a2.json",  # an unreleased counter format
+            "garbage.json",
+        ]
+        for name in old:
+            (directory / name).write_text("{}")
+        if common._LOCK_IMPL == "fcntl":
+            assert common._spool_span(_span("keep"), ROUTE)  # prunes
+        else:
+            common._spool_prune(directory)
+        assert not [p for p in directory.iterdir() if p.name in old]
+
+    def test_prune_keeps_current_names_including_counters(self):
+        if common._LOCK_IMPL != "fcntl":
+            pytest.skip("spooling needs fcntl")
+        assert common._spool_span(_span("a"), ROUTE)
+        (path,) = _spool()
+        bumped = path.rename(common._entry_with_attempts(path, 2))
+        common._spool_prune(path.parent)
+        assert bumped.exists()

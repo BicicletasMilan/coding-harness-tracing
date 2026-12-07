@@ -696,6 +696,8 @@ _FLUSH_MAX_ATTEMPTS = 5
 _FLUSH_LAUNCH_INTERVAL_S = 60.0
 # Stop a run after this many consecutive 401/403/404: config, auth or proxy trouble, not the entries'.
 _FLUSH_MAX_AUTH_ERRORS = 3
+# ...but they are not kept at the head of the queue for ever either.
+_FLUSH_MAX_AUTH_ATTEMPTS = 20
 _AUTH_ERRORS = frozenset({401, 403, 404})
 # Bodies up to this size get the short cautious timeout; larger ones get more time
 # (the socket timeout covers each send, so a big body cannot finish in 10 s on a slow link).
@@ -835,6 +837,7 @@ def _circuit_record_success(url: str, state: _Circuit, cautious: bool) -> None:
 # Entries are named <ns timestamp>-<route digest>-<pid>-r<random>[.a<attempts>].json, so a name sort
 # is oldest first and a flusher can tell whose entry it is without opening it.
 _ATTEMPTS_RE = re.compile(r"\.a(\d+)\.json$")
+_ENTRY_NAME_RE = re.compile(r"^\d{20}-[0-9a-f]{8}-\d+-r[0-9a-f]{6}(\.a\d+)?\.json$")
 
 
 def _route_digest(route: dict) -> str:
@@ -888,8 +891,10 @@ def _spool_nonempty(digest: Optional[str] = None) -> bool:
 def _spool_prune(directory: Path) -> None:
     """Drop entries older than the max age, then the oldest beyond the file/size caps.
 
-    Only entries and orphaned ``*.tmp`` files are touched; the flush lock and
-    the launch marker live in the same dir and must never be removed.
+    Also drops entry files whose name is not in the current format (leftovers of
+    earlier layouts, which no flusher would route). Only entries and orphaned
+    ``*.tmp`` files are touched; the flush lock and the launch marker live in
+    the same dir and must never be removed.
     """
     now = time.time()
     entries = []
@@ -904,7 +909,7 @@ def _spool_prune(directory: Path) -> None:
             continue
         if not _is_entry(p):
             continue
-        if now - st.st_mtime > _SPOOL_MAX_AGE_S:
+        if not _ENTRY_NAME_RE.match(p.name) or now - st.st_mtime > _SPOOL_MAX_AGE_S:
             p.unlink(missing_ok=True)
             continue
         entries.append((p, st.st_size))
@@ -985,6 +990,20 @@ def _service_name(span_dict: dict) -> str:
     return ""
 
 
+def _count_attempt(path: Path, limit: int, what: str) -> bool:
+    """Bump the entry's attempt count; drop it at ``limit``. True when it was dropped."""
+    attempts = _entry_attempts(path) + 1
+    if attempts >= limit:
+        error(f"spool: dropping {path.name} after {attempts} failed attempts ({what})")
+        path.unlink(missing_ok=True)
+        return True
+    try:
+        path.rename(_entry_with_attempts(path, attempts))
+    except OSError:
+        pass
+    return False
+
+
 def flush_spool(
     max_seconds: float = _FLUSH_MAX_SECONDS,
     max_files: int = _FLUSH_MAX_FILES,
@@ -998,15 +1017,18 @@ def flush_spool(
     entry is skipped and left for a flusher that matches. With ``digests``
     only entries of those routes are even opened (the file name carries the
     route digest). Per entry: deleted after a 2xx or a permanent 4xx, and
-    after ``_FLUSH_MAX_ATTEMPTS`` failed attempts (5xx answers, gateway errors
-    and transport failures all count); kept on a transient 4xx and on
-    401/403/404, which are not the entry's fault. A failure of a small entry
-    (the live-send size class) opens the circuit like a live send; a failure
-    of a big one only stops the run, so one entry that never fits in the
-    timeout cannot keep the circuit flapping for live sends. The run stops
-    at a transport failure, when the entry's circuit is open, on a transient
-    4xx, after 3 consecutive 401/403/404 or a few consecutive 5xx, or when
-    the time/file budget is spent (skipped entries do not count).
+    after ``_FLUSH_MAX_ATTEMPTS`` failed attempts; kept on a transient 4xx.
+    What counts as an attempt: 5xx answers and gateway errors; transport
+    exceptions only for a big entry (a small one's transport failure is the
+    network, and already opens the circuit); 401/403/404 too, but they are
+    not the entry's fault so they get ``_FLUSH_MAX_AUTH_ATTEMPTS``. A failure
+    of a small entry (the live-send size class) opens the circuit like a
+    live send and stops the run; a failure of a big one leaves the circuit
+    alone, so one entry that never fits in the timeout cannot keep it
+    flapping for live sends, and the run goes on with the next entry. The
+    run also stops on a transient 4xx, after 3 consecutive 401/403/404 or a
+    few consecutive 5xx, or when the time/file budget is spent (skipped
+    entries do not count). Entries are sent with a size-scaled timeout.
     """
     lock = _try_flush_lock(_flush_lock_path())
     if lock is None:
@@ -1058,35 +1080,33 @@ def flush_spool(
                 path.unlink(missing_ok=True)
                 continue
             attempted += 1
-            result = _post_otlp(*request, record_failure=len(request[1]) <= _SMALL_BODY_BYTES)
+            small = len(request[1]) <= _SMALL_BODY_BYTES
+            result = _post_otlp(*request, record_failure=small, scale_timeout=True)
+
             if result.ok:
                 path.unlink(missing_ok=True)
                 done += 1
                 server_errors = auth_errors = 0
-            elif result.http_status in _AUTH_ERRORS and not result.transport_failed:
-                auth_errors += 1  # kept: a wrong key or URL is not the entry's fault
-                if auth_errors >= _FLUSH_MAX_AUTH_ERRORS:
-                    error(f"spool: {auth_errors} HTTP {result.http_status} answers in a row; stopping, entries kept")
+            elif result.transport_failed:
+                # Small: the circuit is open now and the run stops; a bare transport error is the
+                # network's, not the entry's. Big: the circuit is untouched, count it and go on.
+                if not small or result.http_status:
+                    done += _count_attempt(path, _FLUSH_MAX_ATTEMPTS, result.transport_error)
+                if small:
                     break
-            elif 400 <= result.http_status < 500 and not result.transport_failed:
+            elif result.http_status in _AUTH_ERRORS:
+                done += _count_attempt(path, _FLUSH_MAX_AUTH_ATTEMPTS, f"HTTP {result.http_status}")
+                auth_errors += 1  # a wrong key or URL is not the entry's fault
+                if auth_errors >= _FLUSH_MAX_AUTH_ERRORS:
+                    error(f"spool: {auth_errors} HTTP {result.http_status} answers in a row; stopping")
+                    break
+            elif 400 <= result.http_status < 500:
                 if result.http_status in _TRANSIENT_HTTP_4XX:
                     break
                 path.unlink(missing_ok=True)  # the backend refuses it for good
                 done += 1
             else:
-                what = result.transport_error or f"HTTP {result.http_status}"
-                attempts = _entry_attempts(path) + 1
-                if attempts >= _FLUSH_MAX_ATTEMPTS:
-                    error(f"spool: dropping {path.name} after {attempts} failed attempts ({what})")
-                    path.unlink(missing_ok=True)
-                    done += 1
-                else:
-                    try:
-                        path.rename(_entry_with_attempts(path, attempts))
-                    except OSError:
-                        pass
-                if result.transport_failed:
-                    break
+                done += _count_attempt(path, _FLUSH_MAX_ATTEMPTS, f"HTTP {result.http_status}")
                 server_errors += 1
                 if server_errors >= _FLUSH_MAX_SERVER_ERRORS:
                     break
@@ -1147,7 +1167,14 @@ def _launch_flusher(digest: str = "") -> None:
 # --- Delivery ---
 
 
-def _post_otlp(url: str, body: bytes, headers: dict, label: str, record_failure: bool = True) -> _PostResult:
+def _post_otlp(
+    url: str,
+    body: bytes,
+    headers: dict,
+    label: str,
+    record_failure: bool = True,
+    scale_timeout: bool = False,
+) -> _PostResult:
     """POST an encoded OTLP payload and keep the circuit breaker up to date.
 
     The backend counts as unreachable, opening or extending the circuit, on a
@@ -1159,9 +1186,10 @@ def _post_otlp(url: str, body: bytes, headers: dict, label: str, record_failure:
     not retried. After an open window the first call is the probe: it renews
     the window while it runs so concurrent hooks keep spooling instead of
     probing too. The probe, and every send within the cap window after a
-    failure, gets a short timeout and no retry; the short timeout is for
-    small bodies, a big one gets time for its size (up to the normal
-    timeout). ``record_failure=False`` leaves the circuit alone on failure.
+    failure, gets a short timeout and no retry. A live send always keeps that
+    cap (it spools on failure anyway); the flusher passes ``scale_timeout`` so
+    a big body gets time for its size, up to the normal timeout.
+    ``record_failure=False`` leaves the circuit alone on failure.
     """
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     timeout = _send_timeout()
@@ -1169,7 +1197,8 @@ def _post_otlp(url: str, body: bytes, headers: dict, label: str, record_failure:
     half_open = state.open_until > 0
     cautious = half_open or (state.last_failure_at > 0 and time.time() - state.last_failure_at < _BACKOFF_CAP_S)
     if cautious:
-        timeout = min(timeout, _PROBE_TIMEOUT_S + max(len(body) - _SMALL_BODY_BYTES, 0) / _BODY_BYTES_PER_S)
+        extra = max(len(body) - _SMALL_BODY_BYTES, 0) / _BODY_BYTES_PER_S if scale_timeout else 0.0
+        timeout = min(timeout, _PROBE_TIMEOUT_S + extra)
     if half_open:
         _circuit_write(url, state._replace(open_until=time.time() + timeout + 1))
     for attempt in (1, 2):
