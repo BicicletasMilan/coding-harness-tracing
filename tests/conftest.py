@@ -59,6 +59,20 @@ def isolate_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_delivery_state(tmp_path, monkeypatch):
+    """Keep the send circuit breaker and the disk spool out of the real ~/.arize/harness.
+
+    ``core.common`` reads ``core.constants.BASE_DIR`` at call time; point it at a
+    temp dir so a test that makes ``send_span`` fail never leaves a spool file or
+    an open circuit behind for the developer's real hooks. ``tmp_harness_dir``
+    re-patches it to its own tree.
+    """
+    import core.constants as c
+
+    monkeypatch.setattr(c, "BASE_DIR", tmp_path / "isolated-delivery" / ".arize" / "harness")
+
+
+@pytest.fixture(autouse=True)
 def isolate_setup_files(tmp_path, monkeypatch):
     """Point ``core.setup.INSTALL_DIR`` at a temp dir so tests never write to the real HOME.
 
