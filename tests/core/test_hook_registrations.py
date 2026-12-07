@@ -144,7 +144,7 @@ class TestHooksJson:
         assert "hooks" in hooks_data
 
     def test_all_claude_events_registered(self, hooks_data):
-        """All 12 Claude hook events must be present."""
+        """All 14 Claude hook events must be present."""
         expected_events = {
             "SessionStart",
             "UserPromptSubmit",
@@ -158,6 +158,8 @@ class TestHooksJson:
             "Notification",
             "PermissionRequest",
             "SessionEnd",
+            "UserPromptExpansion",
+            "PermissionDenied",
         }
         actual_events = set(hooks_data["hooks"].keys())
         assert expected_events == actual_events
