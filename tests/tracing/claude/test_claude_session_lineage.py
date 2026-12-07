@@ -135,14 +135,46 @@ def test_child_does_not_take_the_launchers_terminal():
     hc.assert_not_called()
 
 
-def test_multiplexer_pane_claude_is_not_a_child():
-    """A claude in a tmux pane carries the id of the session that started the server, but no
-    claude runs above it: it is a top-level session (and keeps its terminal)."""
-    attrs = _detect(_multiplexer_table())
+def _assert_inherited_not_child(attrs):
     assert attrs["session.is_child"] is False
     assert "session.parent_id" not in attrs
-    assert attrs["session.hc_terminal"] == "t4r"
+    assert attrs["session.inherited_session_id"] == MOTHER
+    assert "session.hc_terminal" not in attrs and "session.hc_parent_terminal" not in attrs
     assert attrs["session.messaging_socket"] == OWN_SOCKET
+
+
+def test_multiplexer_pane_claude_is_inherited_not_child():
+    """A claude in a tmux pane carries the id (and the HC terminal) of the session that started
+    the server, but no claude runs above it: not confirmed as a child, terminal omitted."""
+    hc = mock.Mock(return_value={"parent": "t1x"})
+    _assert_inherited_not_child(_detect(_multiplexer_table(), hc=hc))
+    hc.assert_not_called()
+
+
+def _detached_child_table():
+    """claude -p started with setsid or ( ... &): its parent is init, the launcher is out of reach."""
+    table = _child_table()
+    table[300] = (*table[300][:2], 1, table[300][3])
+    return table
+
+
+def test_detached_claude_p_is_inherited_not_child():
+    hc = mock.Mock(return_value={"parent": "t1x"})
+    _assert_inherited_not_child(_detect(_detached_child_table(), hc=hc))
+    hc.assert_not_called()
+
+
+def test_clean_top_level_has_its_terminal_and_no_inherited_id():
+    attrs = _detect(_top_level_table())
+    assert attrs["session.hc_terminal"] == "t4r"
+    assert attrs["session.hc_parent_terminal"] == "t1x"
+    assert "session.inherited_session_id" not in attrs and "session.parent_id" not in attrs
+
+
+def test_confirmed_child_has_no_inherited_session_id():
+    attrs = _detect(_child_table())
+    assert attrs["session.parent_id"] == MOTHER
+    assert "session.inherited_session_id" not in attrs
 
 
 def test_launcher_must_have_a_claude_above_within_the_hop_limit():
@@ -152,15 +184,15 @@ def test_launcher_must_have_a_claude_above_within_the_hop_limit():
     chain[211] = ("claude", EXEC, 1, {})
     table[300] = (*table[300][:2], 200, table[300][3])
     table.update(chain)
-    assert _detect(table)["session.is_child"] is False
+    _assert_inherited_not_child(_detect(table))
     table[205] = ("claude", EXEC, 206, {})  # within the limit
     assert _detect(table)["session.is_child"] is True
 
 
-def test_unreadable_proc_above_the_claude_leaves_the_parent_unknown():
+def test_unreadable_proc_above_the_claude_is_not_confirmed():
     table = _child_table()
     del table[200]
-    assert "session.is_child" not in _detect(table)
+    _assert_inherited_not_child(_detect(table))
 
 
 def test_mother_found_by_a_version_named_binary_beside_execpath():
@@ -174,8 +206,7 @@ def test_binary_beside_a_launcher_execpath_is_not_a_claude():
     table = _child_table()
     env = {**HOOK_ENV, "CLAUDE_CODE_EXECPATH": "/usr/bin/claude"}
     table[100] = ("bash", "/usr/bin/bash", 50, {})
-    attrs = _detect(table, environ=env)
-    assert attrs["session.is_child"] is False
+    _assert_inherited_not_child(_detect(table, environ=env))
 
 
 def test_hook_socket_equal_to_the_initial_one_is_dropped():

@@ -11,12 +11,15 @@ Attributes (omitted when unknown):
                               A turn that arrives as a ``<cross-session-message>``
                               carries the sender's socket (``turn.origin_from``).
 ``session.attended``          ``CLAUDE_CODE_SESSION_ATTENDED`` (a person is at it).
-``session.hc_terminal``       ``HC_TERMINAL_ID`` (the hc terminal that runs it). Omitted for
-                              a child: the variable is inherited from its launcher.
+``session.hc_terminal``       ``HC_TERMINAL_ID`` (the hc terminal that runs it). Omitted when
+                              the environment was inherited from another session.
 ``session.hc_parent_terminal`` ``parent`` of ``hc get <terminal>``: the terminal
                               that created this one. A terminal made by ``hc run``
                               does not inherit the creator's session environment, so
                               this is the only link to the orchestrator.
+``session.inherited_session_id``  the other session's id found in the ``claude`` process's
+                              initial environment when no ``claude`` above it confirms a
+                              launcher (``is_child`` stays false, no ``parent_id``).
 ``session.parent_id`` / ``session.is_child``  set when the ``claude`` process was
                               launched from another session's tools (``claude -p``
                               from a Bash call). Claude Code puts the launcher's
@@ -134,17 +137,19 @@ def find_launcher(
     read_comm: Optional[Callable[[int], Optional[str]]] = None,
     read_exe: Optional[Callable[[int], Optional[str]]] = None,
     max_hops: int = MAX_PARENT_HOPS,
-) -> Optional[Tuple[str, str]]:
-    """Walk up from this process to the first ``claude``; ``(launcher_session_id, initial_socket)``.
+) -> Optional[Tuple[str, str, str]]:
+    """Walk up from this process to the first ``claude``: ``(launcher, inherited, initial_socket)``.
 
-    ``launcher_session_id`` is the ``CLAUDE_CODE_SESSION_ID`` in that ``claude``'s INITIAL
-    environment, but only when it names another session AND another ``claude`` process runs
-    above it (same hop limit). Otherwise it is ``""``: a tmux or herdr server started from a
-    session's Bash keeps that session's id in its environment, so every ``claude`` opened in
-    its panes would otherwise look like a child of it. ``initial_socket`` is the
+    ``inherited`` is the ``CLAUDE_CODE_SESSION_ID`` in that ``claude``'s INITIAL environment
+    when it names another session (``""`` otherwise). ``launcher`` equals ``inherited`` only
+    when another ``claude`` process also runs above it (same hop limit), else ``""``: a tmux or
+    herdr server started from a session's Bash keeps that session's id in its environment, and
+    a ``claude -p`` started with ``setsid`` or ``( ... &)`` loses its ancestry, so in both the
+    id is inherited but the launcher is not confirmed. ``initial_socket`` is the
     ``CLAUDE_CODE_MESSAGING_SOCKET`` of that initial environment (``""`` when absent).
 
-    Returns None when no ``claude`` is found or ``/proc`` cannot be read along the way.
+    Returns None when no ``claude`` is found or ``/proc`` cannot be read up to it; an unreadable
+    ``/proc`` above it counts as not confirmed.
     """
     read_environ = read_environ or _read_proc_environ
     read_ppid = read_ppid or _read_ppid
@@ -180,22 +185,22 @@ def find_launcher(
     socket_path = initial.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
     launcher = initial.get("CLAUDE_CODE_SESSION_ID", "")
     if not (launcher and launcher != own_session_id and _SESSION_ID_RE.match(launcher)):
-        return "", socket_path
+        return "", "", socket_path
 
     # The id could be stale: confirm that a live ``claude`` is above this one.
     above = read_ppid(pid)
     for _ in range(max_hops):
         if above is None:
-            return None
+            return "", launcher, socket_path
         if above <= 1:
-            return "", socket_path
+            return "", launcher, socket_path
         found = is_claude(above)
         if found is None:
-            return None
+            return "", launcher, socket_path
         if found:
-            return launcher, socket_path
+            return launcher, launcher, socket_path
         above = read_ppid(above)
-    return "", socket_path
+    return "", launcher, socket_path
 
 
 def detect_session_lineage(
@@ -208,9 +213,14 @@ def detect_session_lineage(
 ) -> Dict[str, Any]:
     """The ``session.*`` lineage attributes for this session; unknown ones are left out.
 
-    A ``claude -p`` child inherits ``HC_TERMINAL_ID`` from its launcher, so for a child
-    the terminal attributes would describe the LAUNCHER's terminal: they are omitted and
-    ``hc`` is not called. Likewise a messaging socket equal to the one in the ``claude``
+    A ``claude`` whose initial environment carries ANOTHER session's id inherited its
+    environment, ``HC_TERMINAL_ID`` included, so the terminal attributes would describe the
+    other session's terminal: they are omitted and ``hc`` is not called, launcher confirmed
+    or not. When the launcher is confirmed by a ``claude`` above it, ``session.parent_id`` and
+    ``session.is_child=true`` are set. When it is not (``setsid``, ``( ... &)``, a tmux pane
+    whose server was started from a session), ``session.is_child`` stays false and the foreign
+    id goes in ``session.inherited_session_id``: the ETL decides, with a time window, whether
+    it is a child. Likewise a messaging socket equal to the one in the ``claude``
     process's initial environment is the launcher's, not this session's, and is dropped.
 
     The ETL must compare terminals by their ``tNN`` part only (``turn.origin_from`` can be
@@ -223,16 +233,20 @@ def detect_session_lineage(
     hc_get = hc_get or _hc_get
 
     is_child = False
+    inherits_session = False
     initial_socket = ""
     try:
         if platform.startswith("linux") and session_id:
             found = find_launcher(session_id, environ=environ, **proc_readers)
             if found is not None:
-                launcher, initial_socket = found
+                launcher, inherited, initial_socket = found
                 is_child = bool(launcher)
+                inherits_session = bool(inherited)
                 attrs["session.is_child"] = is_child
                 if is_child:
                     attrs["session.parent_id"] = launcher
+                elif inherited:
+                    attrs["session.inherited_session_id"] = inherited
     except Exception:
         pass
 
@@ -246,7 +260,7 @@ def detect_session_lineage(
     except Exception:
         pass
 
-    if not is_child:
+    if not inherits_session:
         try:
             terminal = environ.get("HC_TERMINAL_ID", "")
             if _HC_ID_RE.match(terminal):
