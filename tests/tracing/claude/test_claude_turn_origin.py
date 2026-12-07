@@ -16,7 +16,7 @@ from tracing.claude_code.hooks.handlers import (
     _handle_stop_failure,
     _handle_user_prompt_expansion,
 )
-from tracing.claude_code.hooks.turn_origin import classify_turn_origin
+from tracing.claude_code.hooks.turn_origin import classify_turn_origin, hc_sender_terminal
 
 HOOKS_JSON = Path(__file__).parents[3] / "tracing" / "claude_code" / "hooks" / "hooks.json"
 FIXTURE = Path(__file__).parent / "fixtures" / "main_tool_cycle.jsonl"
@@ -48,6 +48,11 @@ TICKET = '{"ticket": {"id": 7, "title": "algo"}}'
         (CROSS, {}, ("cross_session", "odoo-project-ae:prompting")),
         ('<cross-session-message from-name="solo">hola</cross-session-message>', {}, ("cross_session", "solo")),
         (HC, {}, ("orchestrator", "t15q")),
+        ('<hc from="t32">texto</hc>', {}, ("orchestrator", "t32")),
+        ('<hc from="t3 lead" reach="hc send t3 when done or stuck">Review x.rs</hc>', {}, ("orchestrator", "t3")),
+        ('<hc from="ralph/t4k">hola</hc>', {}, ("orchestrator", "ralph/t4k")),
+        ('<hc from="t7 t82703-sale">hola</hc>', {}, ("orchestrator", "t7")),
+        ("<hc from='t9b'>comilla simple</hc>", {}, ("orchestrator", "t9b")),
         ("<hc>t9z</hc>", {}, ("orchestrator", "t9z")),
         (TICKET, {}, ("automation", "")),
         ("arregla el bug de las ventas", {"entrypoint": "sdk-cli"}, ("automation", "")),
@@ -58,6 +63,22 @@ TICKET = '{"ticket": {"id": 7, "title": "algo"}}'
         ("<ide_opened_file>a.py</ide_opened_file> mira esto", {}, ("human", "")),
         ("<ide_selection>x = 1</ide_selection> por que falla", {}, ("human", "")),
         ("<pasted_content id=1>log</pasted_content> que significa", {}, ("human", "")),
+        ('<pasted_content id=1>\n<hc from="t32">texto largo</hc></pasted_content>', {}, ("orchestrator", "t32")),
+        ("<pasted_content id=2 lines=40>  <hc>t15q is blocked</hc>", {}, ("orchestrator", "t15q")),
+        ('<pasted_content id=3><hc from="t3 lead" reach="x">Review</hc>', {}, ("orchestrator", "t3")),
+        ('<pasted_content id=4>mira: <hc from="t32">x</hc></pasted_content>', {}, ("human", "")),
+        # Claude Code closes a paste with </pasted_content id="..."> (the id repeats on the closing tag).
+        ('\n\n<pasted_content id="a1">\n<hc from="t7">x</hc>\n</pasted_content id="a1">\n', {}, ("orchestrator", "t7")),
+        # A person commenting after (or before) a pasted hc message wrote that prompt.
+        ('<pasted_content id=1><hc from="t7">x</hc></pasted_content> ¿por qué dice esto?', {}, ("human", "")),
+        (
+            '<pasted_content id="a1">\n<hc from="t7">x</hc>\n</pasted_content id="a1">\n\n¿por qué dice esto?',
+            {},
+            ("human", ""),
+        ),
+        ('<hc from="t7">x</hc> mira esto', {}, ("human", "")),
+        ("<hc>t15q is blocked</hc> y esto?", {}, ("human", "")),
+        ('<hc from="t7">sin cierre, mira esto', {}, ("human", "")),
         ("", {}, ("human", "")),
         (None, {}, ("human", "")),
     ],
@@ -87,6 +108,48 @@ def test_classify_does_not_mistake_paths_or_broken_json_for_machines():
     assert classify_turn_origin("/etc/hosts tiene un error")[0] == "human"
     assert classify_turn_origin("{no es json")[0] == "human"
     assert classify_turn_origin("[1, 2]")[0] == "human"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        '<hc from="">vacio</hc>',
+        '<hc from="t32;rm -rf /">x</hc>',
+        '<hc from="../../etc/passwd">x</hc>',
+        '<hc from="Orquestador">x</hc>',
+        '<hc from="secreto t3">x</hc>',
+        "<hc from=t32>sin comillas</hc>",
+        "<hc >sin from</hc>",
+        '<hcx from="t3">otra etiqueta</hcx>',
+    ],
+)
+def test_invalid_hc_sender_gives_empty_detail(prompt):
+    origin, detail = classify_turn_origin(prompt)
+    assert detail == ""
+    assert hc_sender_terminal(prompt) == ""
+    assert origin == ("orchestrator" if prompt.startswith(("<hc ", "<hc>")) else "human")
+
+
+def test_pasted_hc_message_is_orchestrator_not_human():
+    """A long ``hc send`` reaches Claude Code wrapped in ``<pasted_content ...>``.
+
+    Treating every pasted block as a person's prompt counted those machine turns as
+    human (113 turns in 34 sessions in one review). Only a block whose content starts
+    with an hc tag is reclassified; any other pasted content is still a person's.
+    """
+    wrapped = '<pasted_content id=1 lines=30>\n<hc from="t32">texto</hc>'
+    assert classify_turn_origin(wrapped) == ("orchestrator", "t32")
+    assert hc_sender_terminal(wrapped) == "t32"
+    assert classify_turn_origin("<pasted_content id=1>log de error</pasted_content> por que")[0] == "human"
+    assert classify_turn_origin("<pasted_content id=1>\nTraceback...\n</pasted_content>")[0] == "human"
+
+
+def test_hc_sender_terminal_only_for_from_messages():
+    assert hc_sender_terminal('<hc from="t32">x</hc>') == "t32"
+    assert hc_sender_terminal('<hc from="t3 lead" reach="x">x</hc>') == "t3"
+    assert hc_sender_terminal("<hc>t15q is blocked</hc>") == ""  # a note about a child, not a sender
+    assert hc_sender_terminal("hola") == ""
+    assert hc_sender_terminal(None) == ""
 
 
 def test_tagged_sender_wins_over_automation_entrypoint():
@@ -213,6 +276,39 @@ class TestRootSpanOrigin:
         root = _attrs(_spans(captured_spans[0])[0])
         assert root["turn.origin"] == "orchestrator"
         assert root["turn.origin_detail"] == "t15q"
+
+
+@pytest.mark.parametrize("stop", [_stop_legacy, _stop_high_fidelity], ids=["legacy", "high_fidelity"])
+class TestHcSenderOrigin:
+    def test_hc_message_carries_the_sender_as_origin_from(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, '<hc from="t3 lead" reach="hc send t3 when done">Review x.rs</hc>')
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "orchestrator"
+        assert root["turn.origin_detail"] == "t3"
+        assert root["turn.origin_from"] == "t3"
+        assert all("Review x.rs" not in str(v) for v in root.values() if not str(v).startswith("<"))
+
+    def test_pasted_hc_message(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, '<pasted_content id=1>\n<hc from="t32">largo</hc>')
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "orchestrator"
+        assert root["turn.origin_from"] == "t32"
+
+    def test_child_note_has_no_origin_from(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, HC)
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin_detail"] == "t15q"
+        assert "turn.origin_from" not in root
+
+    def test_invalid_sender_has_no_origin_from(self, stop, mock_resolve, captured_spans, state):
+        _open_turn(state, '<hc from="x;y">hola</hc>')
+        stop()
+        root = _attrs(_spans(captured_spans[0])[0])
+        assert root["turn.origin"] == "orchestrator"
+        assert "turn.origin_detail" not in root and "turn.origin_from" not in root
 
 
 def _expand(name, prompt, args=""):

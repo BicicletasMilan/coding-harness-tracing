@@ -37,10 +37,17 @@ from .adapter import (
     resolve_transcript_path,
     session_vcs_attributes,
 )
+from .session_lineage import record_session_lineage, session_lineage_attributes
 from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
-from .turn_origin import classify_turn_origin
+from .turn_origin import (
+    ORIGIN_CROSS_SESSION,
+    ORIGIN_ORCHESTRATOR,
+    classify_turn_origin,
+    cross_session_origin_from,
+    hc_sender_terminal,
+)
 
 # ---------------------------------------------------------------------------
 # Shared helper
@@ -80,6 +87,9 @@ def _handle_session_start(input_json: dict) -> None:
     entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").strip()
     if entrypoint:
         state.set("session_entrypoint", entrypoint)
+    # Detected on every SessionStart (startup, resume, clear, compact): a resumed
+    # session runs in a new process with a new messaging socket.
+    record_session_lineage(state, input_json.get("session_id") or state.get("session_id") or "")
     log(f"Session started: {state.get('session_id')}")
 
 
@@ -398,6 +408,8 @@ def _turn_origin_attrs(state, raw_prompt: str) -> dict:
 
     Classifies the RAW prompt (before redaction); the prompt itself is never
     published, only the origin and a routing detail (command name, session name).
+    Also carries the session's lineage attributes cached at SessionStart, so a
+    turn can be joined to its launcher without finding the SessionStart span.
     """
     entrypoint = state.get("session_entrypoint") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") or ""
     command = _turn_command(state, raw_prompt)
@@ -410,8 +422,18 @@ def _turn_origin_attrs(state, raw_prompt: str) -> dict:
     attrs = {"turn.origin": origin}
     if detail:
         attrs["turn.origin_detail"] = detail
+    if origin == ORIGIN_CROSS_SESSION:
+        origin_from = cross_session_origin_from(raw_prompt)
+        if origin_from:
+            attrs["turn.origin_from"] = origin_from
+    elif origin == ORIGIN_ORCHESTRATOR:
+        # An hc message from a terminal (not a note about a child): the sender's terminal.
+        sender = hc_sender_terminal(raw_prompt)
+        if sender:
+            attrs["turn.origin_from"] = sender
     if entrypoint:
         attrs["session.entrypoint"] = entrypoint
+    attrs.update(session_lineage_attributes(state))
     return attrs
 
 
