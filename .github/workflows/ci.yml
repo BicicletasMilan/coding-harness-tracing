@@ -37,6 +37,32 @@ jobs:
       - name: Run tests
         run: uv run pytest tests/ -m "not slow"
 
+  # The fork keeps the Claude Code plugin on Python 3.9+ (Ubuntu 22.04 ships
+  # 3.10), but the root pyproject requires 3.11 for the arize-harness installer,
+  # so these run with --no-project and only the hook path's tests.
+  hooks-old-python:
+    name: Claude Code hooks (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+          enable-cache: true
+
+      - name: Run Claude Code tests
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with pytest --with pytest-cov --with pytest-timeout
+          --with python-dotenv --with json5
+          python -m pytest tests/tracing/claude --no-cov
+
   # The Linux and macOS counterpart of windows-offline: builds the wheel and
   # installs it into a throwaway HOME, with the real install.sh --wheel-dir or
   # with pip and arize-harness setup. Developers run the same script locally,
