@@ -41,6 +41,15 @@ from .session_lineage import record_session_lineage, session_lineage_attributes
 from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
+from .turn_context import (
+    clean_snapshot,
+    decode_snapshot,
+    delete_turn_context,
+    encode_snapshot,
+    gc_turn_context_files,
+    read_snapshot,
+    root_attrs_for_turn,
+)
 from .turn_origin import (
     ORIGIN_CROSS_SESSION,
     ORIGIN_ORCHESTRATOR,
@@ -461,6 +470,51 @@ def _handle_user_prompt_expansion(input_json: dict) -> None:
         state.set("pending_command_prompt", prompt)
 
 
+_START_CONTEXT_KEY = "turn_start_context"
+
+
+def _record_start_context(state, snapshot: "dict | None" = None) -> None:
+    """Remember the declared context the turn opens with (a dated snapshot), so a turn that ends in another stage can say so.
+
+    The snapshot is also what an orphaned turn is exported with: whatever the
+    writer saw after that turn was cut short belongs to the next one.
+    """
+    if snapshot is None:
+        snapshot = read_snapshot(state.get("session_id") or "")
+    encoded = encode_snapshot(snapshot)
+    if encoded:
+        state.set(_START_CONTEXT_KEY, encoded)
+    else:
+        state.delete(_START_CONTEXT_KEY)
+
+
+def _closing_snapshot(state, input_json: dict) -> dict:
+    """The declared context as of the moment the turn closed, never one a later event wrote.
+
+    - A deferred worker uses the snapshot its Stop took (a later UserPromptExpansion may
+      have changed the file while the worker waited); with none in the payload, only a
+      file written before the real Stop counts.
+    - The fail-safe close of an orphaned turn (the user cut it short and typed again)
+      has no Stop to date it, and the file may already hold the next prompt's stage, so
+      it uses the snapshot taken when that turn opened.
+    - Any other close reads the file now.
+    """
+    session_id = state.get("session_id") or ""
+    if input_json.get("arize_deferred_stop"):
+        if "arize_turn_context" in input_json:
+            return clean_snapshot(input_json.get("arize_turn_context"))
+        stopped = input_json.get("arize_stopped_at_ms")
+        return read_snapshot(session_id, not_after_ms=stopped if isinstance(stopped, int) else None)
+    if input_json.get("arize_failsafe_close"):
+        return decode_snapshot(state.get(_START_CONTEXT_KEY))
+    return read_snapshot(session_id)
+
+
+def _turn_stage_attrs(state, closing: dict) -> dict:
+    """Root-span attributes for the flow and stage the session declared (harness.*); {} when it declared none."""
+    return root_attrs_for_turn(closing, decode_snapshot(state.get(_START_CONTEXT_KEY)))
+
+
 def _handle_user_prompt_submit(input_json: dict) -> None:
     """Handle user_prompt_submit: set up a new trace (close orphaned turn first)."""
     state = resolve_session(input_json)
@@ -481,7 +535,7 @@ def _handle_user_prompt_submit(input_json: dict) -> None:
     # Retry a retained turn before starting a new one.  A failed export keeps the
     # old state intact so observations and stable span IDs can be retried later.
     if prev_trace_id:
-        retry_input = dict(input_json)
+        retry_input = dict(input_json, arize_failsafe_close=True)
         retry_input.setdefault("last_assistant_message", "(Turn closed by fail-safe: Stop hook did not fire)")
         _handle_stop(retry_input)
         current_trace_id = state.get("current_trace_id")
@@ -504,6 +558,7 @@ def _handle_user_prompt_submit(input_json: dict) -> None:
     state.set("current_trace_prompt_id", prompt_id)
     # Prompts queued behind a turn that never reached Stop have no turn to join.
     state.delete(_QUEUED_PROMPTS_KEY)
+    _record_start_context(state)
 
     # Track transcript position
     transcript = input_json.get("transcript_path", "")
@@ -691,7 +746,7 @@ def _wait_for_final_record(transcript: Path, start_line: int, final_text: str, t
         return True
 
 
-def _defer_stop(state, input_json: dict) -> bool:
+def _defer_stop(state, input_json: dict, turn_context: "dict | None" = None) -> bool:
     """Start a detached worker that exports this turn once its final record lands.
 
     Returns False when the worker could not start, so the caller exports now.
@@ -700,7 +755,14 @@ def _defer_stop(state, input_json: dict) -> bool:
     stopped_at_ms = get_timestamp_ms()
     deadline_ms = stopped_at_ms + int((_FINAL_RECORD_TIMEOUT_S + _DEFERRED_STOP_GRACE_S) * 1000)
     state.set(_DEFERRED_STOP_KEY, str(deadline_ms))
-    payload = json.dumps(dict(input_json, arize_deferred_stop=True, arize_stopped_at_ms=stopped_at_ms))
+    payload = json.dumps(
+        dict(
+            input_json,
+            arize_deferred_stop=True,
+            arize_stopped_at_ms=stopped_at_ms,
+            arize_turn_context=turn_context or {},
+        )
+    )
     # Same sys.path hygiene as the hook launchers: never import from the cwd.
     code = (
         "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
@@ -836,11 +898,18 @@ def _turn_extent(transcript: Path, start_line: int, final_text: str) -> "tuple[i
     return final or (end_line, seen)
 
 
-def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start_line: int, ended_at_ms: int) -> None:
+def _start_queued_turn(
+    state, input_json: dict, transcript: "Path | None", start_line: int, ended_at_ms: int, opening: "dict | None" = None
+) -> None:
     """Open the turn Claude Code runs next for the queued prompts the ended turn did not take."""
     if input_json.get("hook_event_name") not in ("Stop", "StopFailure") or not state.get(_QUEUED_PROMPTS_KEY):
         return
     taken: "set[str]"
+    start_context = (
+        encode_snapshot(opening)
+        if opening is not None
+        else encode_snapshot(read_snapshot(state.get("session_id") or ""))
+    )
     if transcript is None:
         next_line, taken = start_line, set()
     else:
@@ -872,6 +941,10 @@ def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start
                         "trace_start_line": str(next_line),
                     }
                 )
+                if start_context:
+                    data[_START_CONTEXT_KEY] = start_context
+                else:
+                    data.pop(_START_CONTEXT_KEY, None)
             state._write(data)
     except Exception as exc:
         error(f"Failed to open the turn for queued prompts: {exc}")
@@ -1310,6 +1383,7 @@ def _periodic_gc(trace_count: str) -> None:
         count = 0
     if count % 5 == 0:
         gc_stale_state_files()
+        gc_turn_context_files()
 
 
 def _handle_stop(input_json: dict) -> None:
@@ -1331,6 +1405,8 @@ def _handle_stop(input_json: dict) -> None:
     trace_count = state.get("trace_count") or "0"
     user_id = state.get("user_id") or ""
     trace_start_line = int(state.get("trace_start_line") or "0")
+    # The declared stage as of this Stop, taken before anything waits or defers.
+    closing = _closing_snapshot(state, input_json)
 
     # Claude Code v2 ships the assistant's final text directly.  Earlier versions
     # didn't, so we still scan the transcript when last_assistant_message is empty.
@@ -1348,7 +1424,9 @@ def _handle_stop(input_json: dict) -> None:
         if deferred:
             if not _wait_for_final_record(transcript, start_line, last_msg, _FINAL_RECORD_TIMEOUT_S):
                 log(f"Stop: final assistant record not in the transcript after {_FINAL_RECORD_TIMEOUT_S}s")
-        elif not _wait_for_final_record(transcript, start_line, last_msg, 0) and _defer_stop(state, input_json):
+        elif not _wait_for_final_record(transcript, start_line, last_msg, 0) and _defer_stop(
+            state, input_json, closing
+        ):
             return
     stopped_at_ms = input_json.get("arize_stopped_at_ms")
     if not isinstance(stopped_at_ms, int) or isinstance(stopped_at_ms, bool):
@@ -1417,6 +1495,7 @@ def _handle_stop(input_json: dict) -> None:
             if command_source:
                 root_attrs["command.source"] = command_source
             root_attrs.update(_turn_origin_attrs(state, user_prompt))
+            root_attrs.update(_turn_stage_attrs(state, closing))
 
             span_id_overrides = {root_event.event_id: trace_span_id}
             stored_span_ids = state.get("high_fidelity_span_ids") or ""
@@ -1450,7 +1529,7 @@ def _handle_stop(input_json: dict) -> None:
                 return
             _remember_async_subagents(state, graph, span_id_overrides, trace_id, matched_subagents)
             if _acknowledge_exported_turn(state, trace_id, matched_observations, matched_subagents):
-                _start_queued_turn(state, input_json, transcript, trace_start_line, stopped_at_ms)
+                _start_queued_turn(state, input_json, transcript, trace_start_line, stopped_at_ms, closing)
             _periodic_gc(trace_count)
             return
 
@@ -1487,6 +1566,7 @@ def _handle_stop(input_json: dict) -> None:
     if command_source:
         attrs["command.source"] = command_source
     attrs.update(_turn_origin_attrs(state, user_prompt))
+    attrs.update(_turn_stage_attrs(state, closing))
 
     span = build_span(
         f"Turn {trace_count}",
@@ -1506,7 +1586,7 @@ def _handle_stop(input_json: dict) -> None:
     # The legacy payload contains only the Turn span. Preserve unmatched durable
     # observations/descriptors rather than acknowledging data that was not sent.
     if _acknowledge_exported_turn(state, trace_id, [], {}):
-        _start_queued_turn(state, input_json, transcript, trace_start_line, stopped_at_ms)
+        _start_queued_turn(state, input_json, transcript, trace_start_line, stopped_at_ms, closing)
     _periodic_gc(trace_count)
 
 
@@ -1635,6 +1715,7 @@ def _handle_stop_failure(input_json: dict) -> None:
     trace_count = state.get("trace_count") or "0"
     user_id = state.get("user_id") or ""
 
+    failure_closing = _closing_snapshot(state, input_json)
     error_type = input_json.get("error", "") or ""
     error_details = input_json.get("error_details", "") or ""
     last_msg = input_json.get("last_assistant_message", "") or ""
@@ -1658,6 +1739,7 @@ def _handle_stop_failure(input_json: dict) -> None:
     if user_id:
         attrs["user.id"] = user_id
     attrs.update(_turn_origin_attrs(state, user_prompt))
+    attrs.update(_turn_stage_attrs(state, failure_closing))
 
     span = build_span(
         f"Turn {trace_count} (failed)",
@@ -1679,7 +1761,7 @@ def _handle_stop_failure(input_json: dict) -> None:
     trace_start_line = int(state.get("trace_start_line") or "0")
     if _acknowledge_exported_turn(state, trace_id, [], {}):
         transcript = resolve_transcript_path(input_json, session_id)
-        _start_queued_turn(state, input_json, transcript, trace_start_line, get_timestamp_ms())
+        _start_queued_turn(state, input_json, transcript, trace_start_line, get_timestamp_ms(), failure_closing)
 
 
 def _handle_notification(input_json: dict) -> None:
@@ -1807,6 +1889,9 @@ def _handle_permission_denied(input_json: dict) -> None:
     send_span(span)
 
 
+_SESSION_END_DROPS_CONTEXT = ("clear", "logout")
+
+
 def _handle_session_end(input_json: dict) -> None:
     """Handle session_end: log summary and clean up state file."""
     state = resolve_session(input_json)
@@ -1823,6 +1908,11 @@ def _handle_session_end(input_json: dict) -> None:
     # A deferred Stop still reads this state; let it export the last turn first.
     _wait_for_deferred_stop(state)
 
+    # The declared stage survives a normal exit so ``claude --resume`` picks it up (it expires on its own);
+    # it goes when the conversation is cleared or the user logs out.
+    if input_json.get("reason") in _SESSION_END_DROPS_CONTEXT:
+        delete_turn_context(session_id)
+
     # Clean up state file and lock
     if state.state_file is not None:
         state.state_file.unlink(missing_ok=True)
@@ -1833,6 +1923,7 @@ def _handle_session_end(input_json: dict) -> None:
             pass
 
     gc_stale_state_files()
+    gc_turn_context_files()
 
 
 _COMPACT_KEYS = (

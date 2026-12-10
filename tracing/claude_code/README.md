@@ -133,6 +133,43 @@ Uninstall:
 install.bat uninstall claude
 ```
 
+### Span attributes added by this fork
+
+- `tracer.version`: version of the plugin that emitted the span (`plugin.json` on the plugin path, the installed package version otherwise). It is on every span, so which plugin version a user is running is one query away.
+- Everything in `ARIZE_SPAN_ATTRIBUTES` (`k=v,k=v`), on every span, within the limits under *Reserved keys* below. See the environment variables table in the main README for why it exists next to `OTEL_RESOURCE_ATTRIBUTES`.
+- `harness.*` on the turn's root span, from the turn context below.
+
+## Turn context: flow and stage
+
+A workspace can declare which flow and stage its work is in, and the plugin publishes that on the root span of each turn. The plugin knows nothing about any workflow: a hook of the workspace (not part of this plugin) writes a small file per session, and the plugin reads it when the turn closes (`Stop` and `StopFailure`).
+
+**File:** `~/.arize/harness/turn-context/<session_id>.json` (directory overridable with `ARIZE_TURN_CONTEXT_DIR`). The key is only the session id Claude Code gives every hook, so the writer does not need the workspace root.
+
+```json
+{"v": 1, "updated_ms": 1765320000000,
+ "attributes": {"harness.flujo": "asdd", "harness.etapa": "planificar",
+                "harness.etapa_fuente": "lane:asdd-2-plan"}}
+```
+
+Write it atomically (a temp file in the same directory, then `os.replace`). Last writer wins.
+
+**Attributes**
+
+| Attribute | Values |
+|-----------|--------|
+| `harness.flujo` | `sdd`, `ftd`, `asdd` |
+| `harness.etapa` | `abrir`, `especificar`, `planificar`, `implementar`, `verificar`, `pr`, `cerrar` |
+| `harness.etapa_fuente` | the flow's own name for the stage, e.g. `opsx:apply`, `lane:asdd-3-tasks` (matches `^[a-z0-9:_-]{1,40}$`) |
+| `harness.etapa_inicio` | set by the plugin, never by the writer: the stage the turn began in, only when it ended in a different one |
+
+**What gets through.** Only keys matching `^harness\.[a-z_]{1,32}$`, with string values matching `^[a-z0-9:_-]{1,40}$` (a trailing newline does not match), at most 8 keys, and `harness.flujo`/`harness.etapa` inside the lists above. **A file with a single invalid entry is dropped whole**, valid entries included: the turn goes out without any `harness.*` from the context, because a half-declared stage misleads more than none. The same applies when the file is missing, older than 24 hours (`updated_ms`), larger than 8 KB, not version 1, not valid JSON, a symlink or not a regular file. None of these breaks the send.
+
+**Which moment counts.** The plugin takes a dated snapshot of the file when a turn opens and another when its `Stop` arrives, and exports the turn from those, so what a later event writes (for example the stage command of the next prompt) never lands on the turn that already ended. A turn exported by the deferred `Stop` worker uses the snapshot its `Stop` took. A turn cut short with Esc, which has no `Stop`, is closed by the next prompt with the snapshot taken when it opened.
+
+**Lifetime.** `SessionEnd` deletes the file only for reason `clear` or `logout`. On any other exit (including a normal one) it stays, so `claude --resume` finds the stage; it stops counting after 24 hours, and the periodic cleanup deletes files older than 7 days. The cleanup only touches `<session_id>.json` and a writer's `.<session_id>.json.tmp*` leftovers in the default directory, and does nothing when `ARIZE_TURN_CONTEXT_DIR` is set. Subagent events carry the parent's session id, so writers must ignore events that carry an `agent_id`.
+
+**Reserved keys.** Attributes from `config.json`, `OTEL_RESOURCE_ATTRIBUTES` or `ARIZE_SPAN_ATTRIBUTES` cannot set `harness.*` or `tracer.version` on Claude Code spans (they are dropped), and are capped at 32 keys per span, 64 characters per key and 256 characters per string value.
+
 ## Default Settings
 
 | Setting | Default |

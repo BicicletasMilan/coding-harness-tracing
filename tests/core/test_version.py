@@ -295,3 +295,109 @@ class TestBuilds:
         _git(repo, "tag", "-a", "v0.3.0", "-m", "v0.3.0")
         _run("uv", "sync", "--quiet", cwd=repo, extra_env=env)
         assert _run(*report, cwd=repo, extra_env=env) == "0.3.0"
+
+
+class TestTracerVersion:
+    """``core.tracer_version()``: the plugin's own version on the plugin path, ``version()`` elsewhere."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh(self, monkeypatch):
+        monkeypatch.setattr(core, "_TRACER_VERSION", None)
+
+    def _plugin_tree(self, tmp_path, monkeypatch, manifest):
+        root = tmp_path / "plugin"
+        (root / "core").mkdir(parents=True)
+        (root / ".claude-plugin").mkdir()
+        if manifest is not None:
+            (root / ".claude-plugin" / "plugin.json").write_text(manifest, encoding="utf-8")
+        monkeypatch.setattr(core, "__file__", str(root / "core" / "__init__.py"))
+
+    def test_reads_the_plugin_manifest(self, tmp_path, monkeypatch):
+        self._plugin_tree(tmp_path, monkeypatch, '{"version": "1.0.4+bm.12"}')
+        assert core.tracer_version() == "1.0.4+bm.12"
+
+    @pytest.mark.parametrize("manifest", [None, "{", "[]", "{}", '{"version": 3}', '{"version": ""}'])
+    def test_falls_back_to_version(self, tmp_path, monkeypatch, manifest):
+        self._plugin_tree(tmp_path, monkeypatch, manifest)
+        monkeypatch.setattr(core, "version", lambda: "7.7.7")
+        assert core.tracer_version() == "7.7.7"
+
+    def test_through_the_plugin_symlink_finds_the_plugin_manifest(self, tmp_path, monkeypatch):
+        """tracing/claude_code/core is a symlink to the repo's core: ".." must not follow it."""
+        root = tmp_path / "plugin"
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text('{"version": "1.0.4+bm.12"}', encoding="utf-8")
+        shared = tmp_path / "repo" / "core"
+        shared.mkdir(parents=True)
+        (root / "core").symlink_to(shared, target_is_directory=True)
+        monkeypatch.setattr(core, "__file__", str(root / "core" / "__init__.py"))
+        assert core.tracer_version() == "1.0.4+bm.12"
+
+    def test_the_checkout_reports_a_version(self):
+        assert core.tracer_version()
+
+    def test_build_span_stamps_only_the_registered_service(self, monkeypatch):
+        from core import common
+        from core.common import register_span_policy
+
+        monkeypatch.setattr(common, "_SPAN_POLICIES", {})
+        register_span_policy("svc-a", defaults={"tracer.version": "1.2.3"})
+
+        assert _span_attrs(service_name="svc-a")["tracer.version"] == {"stringValue": "1.2.3"}
+        assert "tracer.version" not in _span_attrs(service_name="svc-b")
+        assert _span_attrs(service_name="svc-a", attrs={"tracer.version": "otra"})["tracer.version"] == {
+            "stringValue": "otra"
+        }
+
+    def test_claude_spans_carry_the_plugin_version(self):
+        import tracing.claude_code.hooks.adapter  # noqa: F401  (registers the policy)
+
+        assert "tracer.version" in _span_attrs(service_name="claude-code")
+
+    def test_claude_custom_attributes_cannot_impersonate_the_plugin(self, monkeypatch):
+        import tracing.claude_code.hooks.adapter  # noqa: F401
+
+        monkeypatch.setenv(
+            "ARIZE_SPAN_ATTRIBUTES", "tracer.version=falso,harness.etapa=pr,harness.flujo=sdd,rutavity.perfil=smart"
+        )
+        attrs = _span_attrs(service_name="claude-code")
+        assert attrs["tracer.version"] != {"stringValue": "falso"}
+        assert "harness.etapa" not in attrs and "harness.flujo" not in attrs
+        assert attrs["rutavity.perfil"] == {"stringValue": "smart"}
+
+    def test_claude_custom_attributes_are_bounded(self, monkeypatch):
+        import tracing.claude_code.hooks.adapter  # noqa: F401
+
+        many = ",".join(f"k{i}=v" for i in range(100))
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", f"largo={'x' * 1000},{'k' * 100}=v,{many}")
+        attrs = _span_attrs(service_name="claude-code")
+        assert attrs["largo"] == {"stringValue": "x" * 256}
+        assert "k" * 100 not in attrs
+        custom = [k for k in attrs if k.startswith("k") and k[1:].isdigit() or k == "largo"]
+        assert len(custom) <= 32
+
+    def test_the_policy_leaves_other_services_alone(self, monkeypatch):
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", "harness.etapa=pr," + "a=" + "x" * 1000)
+        attrs = _span_attrs(service_name="codex")
+        assert attrs["harness.etapa"] == {"stringValue": "pr"}
+        assert attrs["a"] == {"stringValue": "x" * 1000}
+
+
+def _span_attrs(**kw):
+    from core.common import build_span
+
+    payload = build_span("t", "LLM", "a" * 16, "b" * 32, **kw)
+    return {a["key"]: a["value"] for a in payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]}
+
+
+def test_claude_plugin_versions_agree():
+    """marketplace.json drives the auto-update; a bump missing from any of the three files ships the wrong version."""
+    import json
+
+    marketplace = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    entry = next(p for p in marketplace["plugins"] if p["name"] == "claude-code-tracing")
+    manifest = json.loads(
+        (REPO_ROOT / "tracing" / "claude_code" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    pyproject = tomllib.loads((REPO_ROOT / "tracing" / "claude_code" / "pyproject.toml").read_text(encoding="utf-8"))
+    assert entry["version"] == manifest["version"] == pyproject["project"]["version"]

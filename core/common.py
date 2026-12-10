@@ -197,14 +197,14 @@ class _Env:
         return default
 
     @staticmethod
-    def _parse_otel_resource_attributes() -> dict:
-        """Parse OTEL_RESOURCE_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str.
+    def _parse_attribute_list(var: str) -> dict:
+        """Parse an env var holding ``"k1=v1,k2=v2"`` into a dict of str->str.
 
         Splits on ',', then on the first '=' per token. Trims whitespace from
         key and value. Tokens with no '=' or an empty key are skipped silently
         (fail-soft). Returns {} when the env var is unset or empty.
         """
-        raw = os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "")
+        raw = os.environ.get(var, "")
         result: dict = {}
         if not raw:
             return result
@@ -219,6 +219,21 @@ class _Env:
             result[key] = value
         return result
 
+    @staticmethod
+    def _parse_otel_resource_attributes() -> dict:
+        """Parse OTEL_RESOURCE_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str."""
+        return _Env._parse_attribute_list("OTEL_RESOURCE_ATTRIBUTES")
+
+    @staticmethod
+    def _parse_span_attributes() -> dict:
+        """Parse ARIZE_SPAN_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str.
+
+        Same format as OTEL_RESOURCE_ATTRIBUTES. It exists because Claude Code
+        does not pass ``OTEL_*`` variables to hook subprocesses (it reserves them
+        for its own telemetry), so the former never reaches the plugin.
+        """
+        return _Env._parse_attribute_list("ARIZE_SPAN_ATTRIBUTES")
+
     def custom_attributes(self, service_name: str = "") -> dict:
         """Resolve custom span attributes for a harness.
 
@@ -226,6 +241,8 @@ class _Env:
           1. top-level ``attributes:`` in config.json (global — all harnesses)
           2. ``harnesses.<service_name>.attributes:`` in config.json (per-harness)
           3. ``OTEL_RESOURCE_ATTRIBUTES`` env var (env always wins)
+          4. ``ARIZE_SPAN_ATTRIBUTES`` env var (same format; wins over 3, and
+             unlike 3 it reaches Claude Code hooks)
 
         Config values keep their JSON type (an int stays an int, bool stays
         bool); env values are always strings. Returns a fresh dict every call.
@@ -247,6 +264,7 @@ class _Env:
                         merged.update(per)
 
         merged.update(self._parse_otel_resource_attributes())
+        merged.update(self._parse_span_attributes())
 
         return merged
 
@@ -1742,6 +1760,57 @@ def _attrs_to_otlp(attrs: dict) -> list:
     return [{"key": k, "value": _to_otlp_attr_value(v)} for k, v in attrs.items()]
 
 
+class _SpanPolicy(NamedTuple):
+    defaults: dict  # added to every span unless the caller already set the key
+    reserved_keys: (
+        tuple  # custom attributes (config, OTEL_RESOURCE_ATTRIBUTES, ARIZE_SPAN_ATTRIBUTES) may not set these
+    )
+    reserved_prefixes: tuple  # ... nor any key starting with one of these
+    max_custom_keys: int  # custom attributes kept per span (the first ones, in layer order)
+    max_value_len: int  # longer custom string values are cut
+    max_key_len: int  # custom attributes with a longer key are dropped
+
+
+_SPAN_POLICIES: "dict[str, _SpanPolicy]" = {}
+
+
+def register_span_policy(
+    service_name: str,
+    defaults: "dict | None" = None,
+    reserved_keys: tuple = (),
+    reserved_prefixes: tuple = (),
+    max_custom_keys: int = 32,
+    max_value_len: int = 256,
+    max_key_len: int = 64,
+) -> None:
+    """Shape what build_span puts on every span built for ``service_name``. Other services are untouched.
+
+    A harness calls this once at import. The Claude plugin stamps ``tracer.version`` and keeps
+    ``harness.*`` for the plugin itself: those keys come from the session's turn context and the
+    plugin, so a user-supplied attribute (which also reaches child spans) cannot impersonate them.
+    """
+    _SPAN_POLICIES[service_name] = _SpanPolicy(
+        dict(defaults or {}), reserved_keys, reserved_prefixes, max_custom_keys, max_value_len, max_key_len
+    )
+
+
+def _custom_span_attributes(policy: "_SpanPolicy | None", custom: dict) -> dict:
+    if policy is None:
+        return custom
+    kept: dict = {}
+    for k, v in custom.items():
+        if not isinstance(k, str) or len(k) > policy.max_key_len:
+            continue
+        if k in policy.reserved_keys or k.startswith(policy.reserved_prefixes):
+            continue
+        if isinstance(v, str) and len(v) > policy.max_value_len:
+            v = v[: policy.max_value_len]
+        kept[k] = v
+        if len(kept) >= policy.max_custom_keys:
+            break
+    return kept
+
+
 def build_span(
     name: str,
     kind: str,
@@ -1768,8 +1837,12 @@ def build_span(
     If end_ms is empty/None/0, defaults to start_ms (matches bash: end="${7:-$start}").
     """
     attrs = {} if attrs is None else dict(attrs)
-    for k, v in env.custom_attributes(service_name).items():
+    policy = _SPAN_POLICIES.get(service_name)
+    for k, v in _custom_span_attributes(policy, env.custom_attributes(service_name)).items():
         attrs.setdefault(k, v)
+    if policy is not None:
+        for k, v in policy.defaults.items():
+            attrs.setdefault(k, v)
 
     start = int(start_ms) if start_ms else 0
     end = int(end_ms) if end_ms else start

@@ -2009,6 +2009,24 @@ class TestCustomAttributes:
         a["mutated"] = "x"
         assert "mutated" not in b
 
+    def test_arize_span_attributes_reaches_the_spans(self, monkeypatch):
+        """Claude Code strips OTEL_* from hook environments, so this one carries the profile."""
+        self._patch_config(monkeypatch, {})
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", "rutavity.perfil=smart, team=payments,garbage,=x")
+        assert env.custom_attributes("claude-code") == {"rutavity.perfil": "smart", "team": "payments"}
+
+    def test_arize_span_attributes_wins_over_otel_and_config(self, monkeypatch):
+        self._patch_config(monkeypatch, {"attributes": {"rutavity.perfil": "config", "a": "config"}})
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "rutavity.perfil=otel,b=otel")
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", "rutavity.perfil=smart")
+        assert env.custom_attributes() == {"rutavity.perfil": "smart", "a": "config", "b": "otel"}
+
+    def test_arize_span_attributes_unset_or_empty_adds_nothing(self, monkeypatch):
+        self._patch_config(monkeypatch, {})
+        assert env.custom_attributes() == {}
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", "")
+        assert env.custom_attributes() == {}
+
 
 # ── build_span × custom_attributes injection tests ───────────────────────
 

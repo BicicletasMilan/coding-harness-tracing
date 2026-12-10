@@ -316,6 +316,8 @@ Most settings live in `.arize/harness/config.json`, but a small set of env vars 
 | `ARIZE_LOG_FILE` | per-harness | Path the harness writes its log to. Adapters default to `~/.arize/harness/logs/<harness>.log`. When this is unset, an `arize-harness` error that names no known harness is logged to `~/.arize/harness/logs/arize-harness.log`. |
 | `ARIZE_TRACE_DEBUG` | `false` | Dump raw hook payloads as JSON under `~/.arize/harness/state/<harness>/debug/`. Codex hooks use this for span-tree inspection. |
 | `OTEL_RESOURCE_ATTRIBUTES` | — | Standard OTel attribute string (`team=payments,environment=prod`) added to every span. Overrides `config.json` `attributes`/`harnesses.<name>.attributes` on key collision; set per-harness by placing it in that harness's settings env block. |
+| `ARIZE_SPAN_ATTRIBUTES` | — | Same `k=v,k=v` format as `OTEL_RESOURCE_ATTRIBUTES`, added to every span and winning over it on key collision. Use this one for Claude Code: Claude Code reserves `OTEL_*` for its own telemetry and does not pass them to hook subprocesses, so `OTEL_RESOURCE_ATTRIBUTES` never reaches the plugin there (other `ARIZE_*`/`PHOENIX_*` variables in the `env` block do). |
+| `ARIZE_TURN_CONTEXT_DIR` | `~/.arize/harness/turn-context` | Directory the Claude Code plugin reads the declared flow and stage from (see [Turn context](tracing/claude_code/README.md#turn-context-flow-and-stage)). |
 
 **Backend overrides** (set if you want env to take priority over `config.json` for a single run):
 
