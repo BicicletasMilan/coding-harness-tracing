@@ -11,7 +11,16 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from core.common import StateManager, env, generate_trace_id, get_timestamp_ms, log, redirect_stderr_to_log_file
+from core import tracer_version
+from core.common import (
+    StateManager,
+    env,
+    generate_trace_id,
+    get_timestamp_ms,
+    log,
+    redirect_stderr_to_log_file,
+    register_span_defaults,
+)
 from core.constants import HARNESSES, STATE_BASE_DIR
 
 # --- Module-level constants derived from HARNESSES ---
@@ -27,6 +36,9 @@ GIT_TIMEOUT_S = 2
 # Route hook stderr to a per-harness log file unless the user already set one.
 os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))
 redirect_stderr_to_log_file()
+
+# Every span says which plugin version emitted it.
+register_span_defaults(SERVICE_NAME, {"tracer.version": tracer_version()})
 
 
 def _get_grandparent_pid() -> str:

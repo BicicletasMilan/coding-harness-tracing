@@ -197,14 +197,14 @@ class _Env:
         return default
 
     @staticmethod
-    def _parse_otel_resource_attributes() -> dict:
-        """Parse OTEL_RESOURCE_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str.
+    def _parse_attribute_list(var: str) -> dict:
+        """Parse an env var holding ``"k1=v1,k2=v2"`` into a dict of str->str.
 
         Splits on ',', then on the first '=' per token. Trims whitespace from
         key and value. Tokens with no '=' or an empty key are skipped silently
         (fail-soft). Returns {} when the env var is unset or empty.
         """
-        raw = os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "")
+        raw = os.environ.get(var, "")
         result: dict = {}
         if not raw:
             return result
@@ -219,6 +219,21 @@ class _Env:
             result[key] = value
         return result
 
+    @staticmethod
+    def _parse_otel_resource_attributes() -> dict:
+        """Parse OTEL_RESOURCE_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str."""
+        return _Env._parse_attribute_list("OTEL_RESOURCE_ATTRIBUTES")
+
+    @staticmethod
+    def _parse_span_attributes() -> dict:
+        """Parse ARIZE_SPAN_ATTRIBUTES ("k1=v1,k2=v2") into a dict of str->str.
+
+        Same format as OTEL_RESOURCE_ATTRIBUTES. It exists because Claude Code
+        does not pass ``OTEL_*`` variables to hook subprocesses (it reserves them
+        for its own telemetry), so the former never reaches the plugin.
+        """
+        return _Env._parse_attribute_list("ARIZE_SPAN_ATTRIBUTES")
+
     def custom_attributes(self, service_name: str = "") -> dict:
         """Resolve custom span attributes for a harness.
 
@@ -226,6 +241,8 @@ class _Env:
           1. top-level ``attributes:`` in config.json (global — all harnesses)
           2. ``harnesses.<service_name>.attributes:`` in config.json (per-harness)
           3. ``OTEL_RESOURCE_ATTRIBUTES`` env var (env always wins)
+          4. ``ARIZE_SPAN_ATTRIBUTES`` env var (same format; wins over 3, and
+             unlike 3 it reaches Claude Code hooks)
 
         Config values keep their JSON type (an int stays an int, bool stays
         bool); env values are always strings. Returns a fresh dict every call.
@@ -247,6 +264,7 @@ class _Env:
                         merged.update(per)
 
         merged.update(self._parse_otel_resource_attributes())
+        merged.update(self._parse_span_attributes())
 
         return merged
 
@@ -1742,6 +1760,19 @@ def _attrs_to_otlp(attrs: dict) -> list:
     return [{"key": k, "value": _to_otlp_attr_value(v)} for k, v in attrs.items()]
 
 
+# Attributes every span of one service gets unless the caller sets them (lowest priority, below custom_attributes).
+_SPAN_DEFAULTS: "dict[str, dict]" = {}
+
+
+def register_span_defaults(service_name: str, attrs: dict) -> None:
+    """Make build_span add ``attrs`` to every span built for ``service_name``.
+
+    A harness calls this once at import (the Claude plugin stamps ``tracer.version``).
+    Other services are untouched.
+    """
+    _SPAN_DEFAULTS.setdefault(service_name, {}).update(attrs)
+
+
 def build_span(
     name: str,
     kind: str,
@@ -1769,6 +1800,8 @@ def build_span(
     """
     attrs = {} if attrs is None else dict(attrs)
     for k, v in env.custom_attributes(service_name).items():
+        attrs.setdefault(k, v)
+    for k, v in _SPAN_DEFAULTS.get(service_name, {}).items():
         attrs.setdefault(k, v)
 
     start = int(start_ms) if start_ms else 0

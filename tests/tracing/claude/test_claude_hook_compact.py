@@ -196,6 +196,7 @@ class TestCompactFlow:
         else:
             assert span["traceId"] != "t" * 32
             assert not span.get("parentSpanId")
+        assert attrs.pop("tracer.version")  # every Claude span says which plugin emitted it
         assert attrs == {
             "session.id": "test-session-123",
             "openinference.span.kind": "CHAIN",

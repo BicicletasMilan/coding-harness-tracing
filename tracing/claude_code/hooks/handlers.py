@@ -41,6 +41,7 @@ from .session_lineage import record_session_lineage, session_lineage_attributes
 from .span_renderer import render_event_graph, tool_use_result_str
 from .tool_buffer import ToolBuffer, ToolObservation
 from .transcript import parse_claude_transcript
+from .turn_context import current_stage, delete_turn_context, gc_turn_context_files, root_attrs_for_turn
 from .turn_origin import (
     ORIGIN_CROSS_SESSION,
     ORIGIN_ORCHESTRATOR,
@@ -461,6 +462,23 @@ def _handle_user_prompt_expansion(input_json: dict) -> None:
         state.set("pending_command_prompt", prompt)
 
 
+_START_STAGE_KEY = "turn_start_etapa"
+
+
+def _record_start_stage(state) -> None:
+    """Remember the declared stage the turn opens in, so a turn that ends in another one can say so."""
+    stage = current_stage(state.get("session_id") or "")
+    if stage:
+        state.set(_START_STAGE_KEY, stage)
+    else:
+        state.delete(_START_STAGE_KEY)
+
+
+def _turn_stage_attrs(state) -> dict:
+    """Root-span attributes for the flow and stage the session declared (harness.*); {} when it declared none."""
+    return root_attrs_for_turn(state.get("session_id") or "", state.get(_START_STAGE_KEY) or "")
+
+
 def _handle_user_prompt_submit(input_json: dict) -> None:
     """Handle user_prompt_submit: set up a new trace (close orphaned turn first)."""
     state = resolve_session(input_json)
@@ -504,6 +522,7 @@ def _handle_user_prompt_submit(input_json: dict) -> None:
     state.set("current_trace_prompt_id", prompt_id)
     # Prompts queued behind a turn that never reached Stop have no turn to join.
     state.delete(_QUEUED_PROMPTS_KEY)
+    _record_start_stage(state)
 
     # Track transcript position
     transcript = input_json.get("transcript_path", "")
@@ -841,6 +860,7 @@ def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start
     if input_json.get("hook_event_name") not in ("Stop", "StopFailure") or not state.get(_QUEUED_PROMPTS_KEY):
         return
     taken: "set[str]"
+    start_stage = current_stage(state.get("session_id") or "")
     if transcript is None:
         next_line, taken = start_line, set()
     else:
@@ -872,6 +892,10 @@ def _start_queued_turn(state, input_json: dict, transcript: "Path | None", start
                         "trace_start_line": str(next_line),
                     }
                 )
+                if start_stage:
+                    data[_START_STAGE_KEY] = start_stage
+                else:
+                    data.pop(_START_STAGE_KEY, None)
             state._write(data)
     except Exception as exc:
         error(f"Failed to open the turn for queued prompts: {exc}")
@@ -1310,6 +1334,7 @@ def _periodic_gc(trace_count: str) -> None:
         count = 0
     if count % 5 == 0:
         gc_stale_state_files()
+        gc_turn_context_files()
 
 
 def _handle_stop(input_json: dict) -> None:
@@ -1417,6 +1442,7 @@ def _handle_stop(input_json: dict) -> None:
             if command_source:
                 root_attrs["command.source"] = command_source
             root_attrs.update(_turn_origin_attrs(state, user_prompt))
+            root_attrs.update(_turn_stage_attrs(state))
 
             span_id_overrides = {root_event.event_id: trace_span_id}
             stored_span_ids = state.get("high_fidelity_span_ids") or ""
@@ -1487,6 +1513,7 @@ def _handle_stop(input_json: dict) -> None:
     if command_source:
         attrs["command.source"] = command_source
     attrs.update(_turn_origin_attrs(state, user_prompt))
+    attrs.update(_turn_stage_attrs(state))
 
     span = build_span(
         f"Turn {trace_count}",
@@ -1658,6 +1685,7 @@ def _handle_stop_failure(input_json: dict) -> None:
     if user_id:
         attrs["user.id"] = user_id
     attrs.update(_turn_origin_attrs(state, user_prompt))
+    attrs.update(_turn_stage_attrs(state))
 
     span = build_span(
         f"Turn {trace_count} (failed)",
@@ -1823,6 +1851,9 @@ def _handle_session_end(input_json: dict) -> None:
     # A deferred Stop still reads this state; let it export the last turn first.
     _wait_for_deferred_stop(state)
 
+    # The stage declared for this session ends with it.
+    delete_turn_context(session_id)
+
     # Clean up state file and lock
     if state.state_file is not None:
         state.state_file.unlink(missing_ok=True)
@@ -1833,6 +1864,7 @@ def _handle_session_end(input_json: dict) -> None:
             pass
 
     gc_stale_state_files()
+    gc_turn_context_files()
 
 
 _COMPACT_KEYS = (
