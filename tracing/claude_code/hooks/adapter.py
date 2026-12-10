@@ -19,7 +19,7 @@ from core.common import (
     get_timestamp_ms,
     log,
     redirect_stderr_to_log_file,
-    register_span_defaults,
+    register_span_policy,
 )
 from core.constants import HARNESSES, STATE_BASE_DIR
 
@@ -37,8 +37,14 @@ GIT_TIMEOUT_S = 2
 os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))
 redirect_stderr_to_log_file()
 
-# Every span says which plugin version emitted it.
-register_span_defaults(SERVICE_NAME, {"tracer.version": tracer_version()})
+# Every span says which plugin version emitted it. harness.* and tracer.version are the plugin's own:
+# attributes from config.json or the environment cannot set them.
+register_span_policy(
+    SERVICE_NAME,
+    defaults={"tracer.version": tracer_version()},
+    reserved_keys=("tracer.version",),
+    reserved_prefixes=("harness.",),
+)
 
 
 def _get_grandparent_pid() -> str:

@@ -1760,17 +1760,55 @@ def _attrs_to_otlp(attrs: dict) -> list:
     return [{"key": k, "value": _to_otlp_attr_value(v)} for k, v in attrs.items()]
 
 
-# Attributes every span of one service gets unless the caller sets them (lowest priority, below custom_attributes).
-_SPAN_DEFAULTS: "dict[str, dict]" = {}
+class _SpanPolicy(NamedTuple):
+    defaults: dict  # added to every span unless the caller already set the key
+    reserved_keys: (
+        tuple  # custom attributes (config, OTEL_RESOURCE_ATTRIBUTES, ARIZE_SPAN_ATTRIBUTES) may not set these
+    )
+    reserved_prefixes: tuple  # ... nor any key starting with one of these
+    max_custom_keys: int  # custom attributes kept per span (the first ones, in layer order)
+    max_value_len: int  # longer custom string values are cut
+    max_key_len: int  # custom attributes with a longer key are dropped
 
 
-def register_span_defaults(service_name: str, attrs: dict) -> None:
-    """Make build_span add ``attrs`` to every span built for ``service_name``.
+_SPAN_POLICIES: "dict[str, _SpanPolicy]" = {}
 
-    A harness calls this once at import (the Claude plugin stamps ``tracer.version``).
-    Other services are untouched.
+
+def register_span_policy(
+    service_name: str,
+    defaults: "dict | None" = None,
+    reserved_keys: tuple = (),
+    reserved_prefixes: tuple = (),
+    max_custom_keys: int = 32,
+    max_value_len: int = 256,
+    max_key_len: int = 64,
+) -> None:
+    """Shape what build_span puts on every span built for ``service_name``. Other services are untouched.
+
+    A harness calls this once at import. The Claude plugin stamps ``tracer.version`` and keeps
+    ``harness.*`` for the plugin itself: those keys come from the session's turn context and the
+    plugin, so a user-supplied attribute (which also reaches child spans) cannot impersonate them.
     """
-    _SPAN_DEFAULTS.setdefault(service_name, {}).update(attrs)
+    _SPAN_POLICIES[service_name] = _SpanPolicy(
+        dict(defaults or {}), reserved_keys, reserved_prefixes, max_custom_keys, max_value_len, max_key_len
+    )
+
+
+def _custom_span_attributes(policy: "_SpanPolicy | None", custom: dict) -> dict:
+    if policy is None:
+        return custom
+    kept: dict = {}
+    for k, v in custom.items():
+        if not isinstance(k, str) or len(k) > policy.max_key_len:
+            continue
+        if k in policy.reserved_keys or k.startswith(policy.reserved_prefixes):
+            continue
+        if isinstance(v, str) and len(v) > policy.max_value_len:
+            v = v[: policy.max_value_len]
+        kept[k] = v
+        if len(kept) >= policy.max_custom_keys:
+            break
+    return kept
 
 
 def build_span(
@@ -1799,10 +1837,12 @@ def build_span(
     If end_ms is empty/None/0, defaults to start_ms (matches bash: end="${7:-$start}").
     """
     attrs = {} if attrs is None else dict(attrs)
-    for k, v in env.custom_attributes(service_name).items():
+    policy = _SPAN_POLICIES.get(service_name)
+    for k, v in _custom_span_attributes(policy, env.custom_attributes(service_name)).items():
         attrs.setdefault(k, v)
-    for k, v in _SPAN_DEFAULTS.get(service_name, {}).items():
-        attrs.setdefault(k, v)
+    if policy is not None:
+        for k, v in policy.defaults.items():
+            attrs.setdefault(k, v)
 
     start = int(start_ms) if start_ms else 0
     end = int(end_ms) if end_ms else start

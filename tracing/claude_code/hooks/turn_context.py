@@ -9,11 +9,16 @@ plugin) keeps one small file per session::
      "attributes": {"harness.flujo": "asdd", "harness.etapa": "planificar",
                     "harness.etapa_fuente": "lane:asdd-2-plan"}}
 
-When the turn closes, the plugin reads it and puts the attributes on the root
-span. The plugin knows nothing about the workflows: it only lets through what
-passes a closed vocabulary, so a writer that gets it wrong cannot publish
-anything from the project. A file that is missing, older than 24 h, broken, or
-with any value outside the vocabulary adds nothing, and never breaks the send.
+The plugin reads it at the moments the turn opens and closes and puts the
+attributes on the root span. It knows nothing about the workflows: it only lets
+through what passes a closed vocabulary, so a writer that gets it wrong cannot
+publish anything from the project. A file that is missing, older than 24 h,
+broken, a symlink, or with any value outside the vocabulary adds nothing, and
+never breaks the send.
+
+A reading is a *snapshot* ({"updated_ms", "attributes"}): the turn that closes
+must not pick up what a later event wrote, so the plugin takes one when the turn
+opens and one when Stop arrives, and exports from those.
 
 Standard library only: hooks run from the plugin tree with no installed packages.
 """
@@ -21,6 +26,7 @@ Standard library only: hooks run from the plugin tree with no installed packages
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Optional
@@ -44,19 +50,30 @@ ETAPAS = frozenset({"abrir", "especificar", "planificar", "implementar", "verifi
 # Keys whose value must be one of a closed set. Any other ``harness.*`` key only has to match _VALUE_RE.
 _CLOSED = {KEY_FLUJO: FLUJOS, KEY_ETAPA: ETAPAS, KEY_ETAPA_INICIO: ETAPAS}
 
-_KEY_RE = re.compile(r"^harness\.[a-z_]{1,32}$")
-_VALUE_RE = re.compile(r"^[a-z0-9:_-]{1,40}$")
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# fullmatch everywhere: "$" would let a trailing newline through.
+_KEY_RE = re.compile(r"harness\.[a-z_]{1,32}")
+_VALUE_RE = re.compile(r"[a-z0-9:_-]{1,40}")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# What a writer leaves behind when interrupted between the temp file and os.replace.
+_TEMP_NAME_RE = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.tmp[A-Za-z0-9._-]{0,32}")
+
+
+def default_turn_context_dir() -> Path:
+    return constants.BASE_DIR / "turn-context"
 
 
 def turn_context_dir() -> Path:
     override = os.environ.get("ARIZE_TURN_CONTEXT_DIR", "")
-    return Path(override).expanduser() if override else constants.BASE_DIR / "turn-context"
+    return Path(override).expanduser() if override else default_turn_context_dir()
+
+
+def _valid_session_id(session_id) -> bool:
+    return isinstance(session_id, str) and _SESSION_ID_RE.fullmatch(session_id) is not None and ".." not in session_id
 
 
 def _context_file(session_id: str) -> Optional[Path]:
     """The session's file, or None when the id could not be a plain file name (never builds a path from it)."""
-    if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id) or ".." in session_id:
+    if not _valid_session_id(session_id):
         return None
     return turn_context_dir() / f"{session_id}.json"
 
@@ -66,9 +83,9 @@ def _validated(attributes) -> dict:
     if not isinstance(attributes, dict) or not attributes or len(attributes) > MAX_KEYS:
         return {}
     for key, value in attributes.items():
-        if not isinstance(key, str) or not _KEY_RE.match(key):
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
             return {}
-        if not isinstance(value, str) or not _VALUE_RE.match(value):
+        if not isinstance(value, str) or not _VALUE_RE.fullmatch(value):
             return {}
         closed = _CLOSED.get(key)
         if closed is not None and value not in closed:
@@ -76,47 +93,108 @@ def _validated(attributes) -> dict:
     return dict(attributes)
 
 
-def turn_context_attrs(session_id: str, now_ms: Optional[int] = None) -> dict:
-    """``harness.*`` attributes declared for this session, or {} (never raises)."""
+def _read_regular_file(path: Path) -> bytes:
+    """Up to MAX_FILE_BYTES+1 bytes of a regular file; refuses symlinks and anything that is not a regular file.
+
+    O_NONBLOCK keeps a FIFO from blocking the hook; the fstat then rejects it.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        return os.read(fd, MAX_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
+def snapshot_from(data, now_ms: Optional[int] = None) -> dict:
+    """A snapshot ({"updated_ms", "attributes"}) from decoded file contents, or {} when anything is off."""
+    if not isinstance(data, dict) or data.get("v", CONTEXT_VERSION) != CONTEXT_VERSION:
+        return {}
+    updated_ms = data.get("updated_ms")
+    if isinstance(updated_ms, bool) or not isinstance(updated_ms, int):
+        return {}
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    if now - updated_ms > MAX_AGE_MS or updated_ms - now > MAX_FUTURE_MS:
+        return {}
+    attributes = _validated(data.get("attributes"))
+    return {"updated_ms": updated_ms, "attributes": attributes} if attributes else {}
+
+
+def read_snapshot(session_id: str, now_ms: Optional[int] = None, not_after_ms: Optional[int] = None) -> dict:
+    """The session's declared context now, or {} (never raises).
+
+    ``not_after_ms``: a file written after that moment belongs to a later event
+    than the one being exported, so it is ignored.
+    """
     try:
         path = _context_file(session_id)
-        if path is None or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+        if path is None:
             return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_regular_file(path)
+        if len(raw) > MAX_FILE_BYTES:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or data.get("v") != CONTEXT_VERSION:
             return {}
-        updated_ms = data.get("updated_ms")
-        if isinstance(updated_ms, bool) or not isinstance(updated_ms, int):
+        snap = snapshot_from(data, now_ms)
+        if snap and not_after_ms is not None and snap["updated_ms"] > not_after_ms:
             return {}
-        now = int(time.time() * 1000) if now_ms is None else now_ms
-        if now - updated_ms > MAX_AGE_MS or updated_ms - now > MAX_FUTURE_MS:
-            return {}
-        return _validated(data.get("attributes"))
+        return snap
     except Exception:
         return {}
 
 
-def current_stage(session_id: str, now_ms: Optional[int] = None) -> str:
-    """The declared ``harness.etapa`` now ("" when there is none)."""
-    return turn_context_attrs(session_id, now_ms).get(KEY_ETAPA, "")
+def turn_context_attrs(session_id: str, now_ms: Optional[int] = None) -> dict:
+    """``harness.*`` attributes declared for this session, or {} (never raises)."""
+    return dict(read_snapshot(session_id, now_ms).get("attributes", {}))
 
 
-def root_attrs_for_turn(session_id: str, start_stage: str = "") -> dict:
-    """Attributes for the turn's root span: the declared context plus the stage the turn began in, when it differs.
+def clean_snapshot(snapshot, now_ms: Optional[int] = None) -> dict:
+    """Re-validate a snapshot that came back from the session state or a worker payload ({} when it is not one)."""
+    if not isinstance(snapshot, dict):
+        return {}
+    try:
+        return snapshot_from(
+            {"updated_ms": snapshot.get("updated_ms"), "attributes": snapshot.get("attributes")}, now_ms
+        )
+    except Exception:
+        return {}
 
-    ``harness.etapa_inicio`` is computed here, from the stage recorded when the
-    turn opened, so a writer's own value for it never reaches the span.
+
+def encode_snapshot(snapshot: dict) -> str:
+    return json.dumps(snapshot, sort_keys=True) if snapshot else ""
+
+
+def decode_snapshot(raw) -> dict:
+    try:
+        return clean_snapshot(json.loads(raw)) if isinstance(raw, str) and raw else {}
+    except ValueError:
+        return {}
+
+
+def stage_of(snapshot: dict) -> str:
+    """The declared ``harness.etapa`` of a snapshot ("" when there is none)."""
+    return (snapshot or {}).get("attributes", {}).get(KEY_ETAPA, "")
+
+
+def root_attrs_for_turn(closing: dict, opening: Optional[dict] = None) -> dict:
+    """Attributes for the turn's root span, from the snapshot taken when it closed and the one taken when it opened.
+
+    ``harness.etapa_inicio`` is computed here: the stage the turn opened in,
+    only when it closed in another. A writer's own value for it never reaches the span.
     """
-    attrs = turn_context_attrs(session_id)
+    attrs = dict((closing or {}).get("attributes", {}))
     attrs.pop(KEY_ETAPA_INICIO, None)
-    stage = attrs.get(KEY_ETAPA, "")
-    if stage and start_stage and start_stage in ETAPAS and start_stage != stage:
-        attrs[KEY_ETAPA_INICIO] = start_stage
+    stage, start = attrs.get(KEY_ETAPA, ""), stage_of(opening or {})
+    if stage and start and start != stage:
+        attrs[KEY_ETAPA_INICIO] = start
     return attrs
 
 
 def delete_turn_context(session_id: str) -> None:
-    """Remove the session's file (at SessionEnd). Never raises."""
+    """Remove the session's file. Never raises."""
     try:
         path = _context_file(session_id)
         if path is not None:
@@ -125,16 +203,32 @@ def delete_turn_context(session_id: str) -> None:
         pass
 
 
+def _is_ours(name: str) -> bool:
+    """A name this contract produces: ``<session_id>.json`` or a writer's temp file."""
+    if name.endswith(".json"):
+        return _valid_session_id(name[: -len(".json")])
+    return _TEMP_NAME_RE.fullmatch(name) is not None
+
+
 def gc_turn_context_files(now_s: Optional[float] = None) -> None:
-    """Remove context files (and leftover temp files of an interrupted write) older than 7 days. Never raises."""
+    """Remove context files (and temp files of an interrupted write) older than 7 days. Never raises.
+
+    Only the default directory is cleaned, and only names the contract produces:
+    ARIZE_TURN_CONTEXT_DIR can point anywhere, and what else lives there is not ours to delete.
+    """
     try:
-        directory = turn_context_dir()
+        if os.environ.get("ARIZE_TURN_CONTEXT_DIR", ""):
+            return
+        directory = default_turn_context_dir()
         if not directory.is_dir():
             return
         cutoff = (time.time() if now_s is None else now_s) - GC_AGE_S
         for path in directory.iterdir():
             try:
-                if path.is_file() and path.stat().st_mtime < cutoff:
+                if not _is_ours(path.name):
+                    continue
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
                     path.unlink(missing_ok=True)
             except OSError:
                 continue

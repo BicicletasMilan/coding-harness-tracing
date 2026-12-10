@@ -338,26 +338,66 @@ class TestTracerVersion:
 
     def test_build_span_stamps_only_the_registered_service(self, monkeypatch):
         from core import common
-        from core.common import build_span, register_span_defaults
+        from core.common import register_span_policy
 
-        monkeypatch.setattr(common, "_SPAN_DEFAULTS", {})
-        register_span_defaults("svc-a", {"tracer.version": "1.2.3"})
+        monkeypatch.setattr(common, "_SPAN_POLICIES", {})
+        register_span_policy("svc-a", defaults={"tracer.version": "1.2.3"})
 
-        def attrs_of(**kw):
-            payload = build_span("t", "LLM", "a" * 16, "b" * 32, **kw)
-            spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
-            return {a["key"]: a["value"] for a in spans}
-
-        assert attrs_of(service_name="svc-a")["tracer.version"] == {"stringValue": "1.2.3"}
-        assert "tracer.version" not in attrs_of(service_name="svc-b")
-        assert attrs_of(service_name="svc-a", attrs={"tracer.version": "otra"})["tracer.version"] == {
+        assert _span_attrs(service_name="svc-a")["tracer.version"] == {"stringValue": "1.2.3"}
+        assert "tracer.version" not in _span_attrs(service_name="svc-b")
+        assert _span_attrs(service_name="svc-a", attrs={"tracer.version": "otra"})["tracer.version"] == {
             "stringValue": "otra"
         }
 
     def test_claude_spans_carry_the_plugin_version(self):
-        import tracing.claude_code.hooks.adapter  # noqa: F401  (registers the default)
-        from core.common import build_span
+        import tracing.claude_code.hooks.adapter  # noqa: F401  (registers the policy)
 
-        payload = build_span("t", "LLM", "a" * 16, "b" * 32, service_name="claude-code")
-        keys = {a["key"] for a in payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]}
-        assert "tracer.version" in keys
+        assert "tracer.version" in _span_attrs(service_name="claude-code")
+
+    def test_claude_custom_attributes_cannot_impersonate_the_plugin(self, monkeypatch):
+        import tracing.claude_code.hooks.adapter  # noqa: F401
+
+        monkeypatch.setenv(
+            "ARIZE_SPAN_ATTRIBUTES", "tracer.version=falso,harness.etapa=pr,harness.flujo=sdd,rutavity.perfil=smart"
+        )
+        attrs = _span_attrs(service_name="claude-code")
+        assert attrs["tracer.version"] != {"stringValue": "falso"}
+        assert "harness.etapa" not in attrs and "harness.flujo" not in attrs
+        assert attrs["rutavity.perfil"] == {"stringValue": "smart"}
+
+    def test_claude_custom_attributes_are_bounded(self, monkeypatch):
+        import tracing.claude_code.hooks.adapter  # noqa: F401
+
+        many = ",".join(f"k{i}=v" for i in range(100))
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", f"largo={'x' * 1000},{'k' * 100}=v,{many}")
+        attrs = _span_attrs(service_name="claude-code")
+        assert attrs["largo"] == {"stringValue": "x" * 256}
+        assert "k" * 100 not in attrs
+        custom = [k for k in attrs if k.startswith("k") and k[1:].isdigit() or k == "largo"]
+        assert len(custom) <= 32
+
+    def test_the_policy_leaves_other_services_alone(self, monkeypatch):
+        monkeypatch.setenv("ARIZE_SPAN_ATTRIBUTES", "harness.etapa=pr," + "a=" + "x" * 1000)
+        attrs = _span_attrs(service_name="codex")
+        assert attrs["harness.etapa"] == {"stringValue": "pr"}
+        assert attrs["a"] == {"stringValue": "x" * 1000}
+
+
+def _span_attrs(**kw):
+    from core.common import build_span
+
+    payload = build_span("t", "LLM", "a" * 16, "b" * 32, **kw)
+    return {a["key"]: a["value"] for a in payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]}
+
+
+def test_claude_plugin_versions_agree():
+    """marketplace.json drives the auto-update; a bump missing from any of the three files ships the wrong version."""
+    import json
+
+    marketplace = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    entry = next(p for p in marketplace["plugins"] if p["name"] == "claude-code-tracing")
+    manifest = json.loads(
+        (REPO_ROOT / "tracing" / "claude_code" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    pyproject = tomllib.loads((REPO_ROOT / "tracing" / "claude_code" / "pyproject.toml").read_text(encoding="utf-8"))
+    assert entry["version"] == manifest["version"] == pyproject["project"]["version"]
